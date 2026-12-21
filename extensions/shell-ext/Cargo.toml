@@ -1,0 +1,16 @@
+[package]
+name = "pylaios-shell-ext"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "pylaios_shell_ext"
+crate-type = ["cdylib"]
+
+[dependencies]
+pylaios-ipc = { path = "../../crates/ipc" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core = "0.58"

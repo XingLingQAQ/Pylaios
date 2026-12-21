@@ -1,0 +1,15 @@
+pub mod context;
+pub mod dir_config;
+pub mod eval;
+
+pub use context::{
+    EnrichError, EnrichOptions, ModifierState, RequestContext, enrich_request,
+    parse_zone_identifier,
+};
+pub use dir_config::{
+    DIR_CONFIG_FILENAME, DirOpenWithConfig, DiscoveredDirConfig, MAX_DIR_CONFIG_BYTES,
+    find_nearest_dir_config, parse_trusted_dir_config, read_dir_config_in,
+};
+pub use eval::{
+    RouteDecision, RouterError, evaluate_rules, format_decision_summary, parse_size_threshold,
+};

@@ -1,0 +1,1206 @@
+mod app_editors;
+mod apps_page;
+mod history_page;
+mod rule_editors;
+mod rules_page;
+mod settings_page;
+mod sidebar;
+
+use crate::build_monogram;
+use crate::theme::{
+    Palette, apply_pylaios_theme, cached_icons_to_images, detect_system_dark_mode,
+    format_unix_relative, lucide_icon, lucide_icon_hover, palette, pylaios_tooltip,
+};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{IconName, Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use pylaios_core::{
+    AppEntry, AppSourceKind, CustomScanDir, DiscoveryConfig, LaunchProfile, ModifierConfig,
+    MultiFileStrategy, PickerLayout, RoutingRule, RuleAction, ThemeMode, UrlRule, WindowPosition,
+};
+use pylaios_discovery::{CachedIcon, HistoryRow, TrustedDirConfig, fuzzy_search_apps};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleTab {
+    Rules,
+    Apps,
+    History,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RulesSubTab {
+    Files,
+    Urls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleFilter {
+    All,
+    Enabled,
+    Disabled,
+    Guard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppFilter {
+    All,
+    Manual,
+    WithProfiles,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppViewMode {
+    List,
+    Grid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryFilter {
+    All,
+    WithExt,
+    NoExt,
+}
+
+/// 后台线程发回管理面板的事件。
+pub enum ConsoleBgEvent {
+    IconsLoaded {
+        icons: HashMap<String, CachedIcon>,
+        warnings: usize,
+    },
+    RescanFinished {
+        apps: Vec<AppEntry>,
+        icons: HashMap<String, CachedIcon>,
+        history: Vec<HistoryRow>,
+        message: String,
+    },
+    Banner {
+        message: String,
+        is_error: bool,
+    },
+}
+
+/// 管理后台启动所需的全部初始数据快照。
+pub struct ConsoleInit {
+    pub apps: Vec<AppEntry>,
+    pub rules: Vec<RoutingRule>,
+    pub url_rules: Vec<UrlRule>,
+    pub profiles: BTreeMap<String, LaunchProfile>,
+    pub history: Vec<HistoryRow>,
+    pub trusted_dirs: Vec<TrustedDirConfig>,
+    pub discovery: DiscoveryConfig,
+    pub modifiers: ModifierConfig,
+
+    pub theme: ThemeMode,
+    pub layout: PickerLayout,
+    pub window_pos: WindowPosition,
+    pub active_profile: String,
+    pub hotkey: String,
+    pub quick_preview: bool,
+    pub autostart: bool,
+    pub incognito: bool,
+    pub history_keep_days: u32,
+
+    pub classic_menu_installed: bool,
+    pub com_openwith_installed: bool,
+    pub com_openwith_error: Option<String>,
+}
+
+/// 手动添加应用表单提交载荷。
+pub struct NewAppInput {
+    pub name: String,
+    pub exec_path: String,
+    pub default_args_raw: String,
+    pub working_dir: String,
+    pub aliases_csv: String,
+}
+
+/// 完整编辑应用表单提交载荷。
+pub struct EditAppInput {
+    pub app_id: String,
+    pub name: String,
+    pub exec_path: String,
+    pub default_args_raw: String,
+    pub working_dir: String,
+    pub aliases_csv: String,
+}
+
+/// 管理后台与后端（SQLite / TOML / Win32 注册表）之间的真实操作接口。
+pub trait ConsoleActions: 'static {
+    fn start_initial_icon_load(&mut self) -> Option<Receiver<ConsoleBgEvent>>;
+    fn trigger_rescan(&mut self) -> Result<Receiver<ConsoleBgEvent>, String>;
+    fn open_picker_now(&mut self) -> Result<(), String>;
+
+    // 应用库 & 启动方案
+    fn set_app_hidden(&mut self, app_id: &str, hidden: bool) -> Result<(), String>;
+    fn add_manual_app(
+        &mut self,
+        input: NewAppInput,
+    ) -> Result<(Vec<AppEntry>, HashMap<String, CachedIcon>), String>;
+    fn update_app(
+        &mut self,
+        input: EditAppInput,
+    ) -> Result<(Vec<AppEntry>, HashMap<String, CachedIcon>), String>;
+    fn delete_manual_app(&mut self, app_id: &str) -> Result<Vec<AppEntry>, String>;
+    fn launch_app_directly(
+        &mut self,
+        app_id: &str,
+        profile_key: Option<&str>,
+    ) -> Result<(), String>;
+    fn save_launch_profile(
+        &mut self,
+        key: String,
+        profile: LaunchProfile,
+    ) -> Result<BTreeMap<String, LaunchProfile>, String>;
+    fn delete_launch_profile(
+        &mut self,
+        key: &str,
+    ) -> Result<BTreeMap<String, LaunchProfile>, String>;
+
+    // 文件路由规则
+    fn add_rule(&mut self, rule: RoutingRule) -> Result<Vec<RoutingRule>, String>;
+    fn update_rule(&mut self, index: usize, rule: RoutingRule) -> Result<Vec<RoutingRule>, String>;
+    fn move_rule(&mut self, from: usize, to: usize) -> Result<Vec<RoutingRule>, String>;
+    fn duplicate_rule(&mut self, index: usize) -> Result<Vec<RoutingRule>, String>;
+    fn toggle_rule_enabled(
+        &mut self,
+        index: usize,
+        enabled: bool,
+    ) -> Result<Vec<RoutingRule>, String>;
+    fn delete_rule(&mut self, index: usize) -> Result<Vec<RoutingRule>, String>;
+
+    // 网址路由规则
+    fn add_url_rule(&mut self, rule: UrlRule) -> Result<Vec<UrlRule>, String>;
+    fn update_url_rule(&mut self, index: usize, rule: UrlRule) -> Result<Vec<UrlRule>, String>;
+    fn toggle_url_rule_enabled(
+        &mut self,
+        index: usize,
+        enabled: bool,
+    ) -> Result<Vec<UrlRule>, String>;
+    fn delete_url_rule(&mut self, index: usize) -> Result<Vec<UrlRule>, String>;
+
+    // 历史记录
+    fn reopen_history_item(&mut self, target_path: &str, app_id: &str) -> Result<(), String>;
+    fn prune_history_now(&mut self) -> Result<(usize, Vec<HistoryRow>), String>;
+
+    // 系统集成 & 信任目录
+    fn trust_directory(&mut self, raw_dir: &str) -> Result<(Vec<TrustedDirConfig>, String), String>;
+    fn revoke_trusted_dir(
+        &mut self,
+        raw_dir: &str,
+    ) -> Result<(Vec<TrustedDirConfig>, String), String>;
+    fn toggle_classic_menu(&mut self, install: bool) -> Result<bool, (bool, String)>;
+    fn toggle_com_openwith(&mut self, enable: bool) -> Result<bool, (bool, Option<String>, String)>;
+    fn open_default_apps_settings(&mut self) -> Result<(), String>;
+
+    // 通用偏好、快捷键、修饰键与扫描配置
+    fn select_theme(&mut self, mode: ThemeMode) -> Result<(), String>;
+    fn select_layout(&mut self, layout: PickerLayout) -> Result<(), String>;
+    fn select_window_pos(&mut self, pos: WindowPosition) -> Result<(), String>;
+    fn update_active_profile(&mut self, profile: &str) -> Result<(), String>;
+    fn update_hotkey(&mut self, hotkey: &str) -> Result<(), String>;
+    fn update_history_days(&mut self, days: u32) -> Result<(), String>;
+    fn toggle_quick_preview(&mut self, enabled: bool) -> Result<(), String>;
+    fn toggle_autostart(&mut self, enabled: bool) -> Result<bool, (bool, String)>;
+    fn toggle_incognito(&mut self, enabled: bool) -> Result<(), String>;
+    fn update_modifiers(&mut self, modifiers: ModifierConfig) -> Result<(), String>;
+    fn update_discovery(&mut self, discovery: DiscoveryConfig) -> Result<(), String>;
+}
+
+// ---------------- 抽屉表单独立状态 ----------------
+
+#[derive(Clone)]
+struct RuleEditorDraft {
+    editing_index: Option<usize>,
+    enabled: bool,
+    name: Entity<InputState>,
+    exts: Entity<InputState>,
+    dir_input: Entity<InputState>,
+    dir_paths: Vec<String>,
+    dir_recursive: bool,
+    ancestors: Entity<InputState>,
+    profiles: Entity<InputState>,
+    min_size: Entity<InputState>,
+    file_count: Entity<InputState>,
+    proc_running: Entity<InputState>,
+    mime_prefix: Entity<InputState>,
+    app_filter: Entity<InputState>,
+    action: RuleAction,
+    zone_id_enabled: bool,
+    selected_target: Option<String>,
+    selected_candidates: Vec<String>,
+}
+
+#[derive(Clone)]
+struct UrlRuleEditorDraft {
+    editing_index: Option<usize>,
+    enabled: bool,
+    name: Entity<InputState>,
+    host_glob: Entity<InputState>,
+    strip_params: Entity<InputState>,
+    app_filter: Entity<InputState>,
+    action: RuleAction,
+    selected_target: Option<String>,
+    selected_candidates: Vec<String>,
+}
+
+#[derive(Clone)]
+struct AppAddDraft {
+    name: Entity<InputState>,
+    exec_path: Entity<InputState>,
+    default_args: Entity<InputState>,
+    working_dir: Entity<InputState>,
+    aliases: Entity<InputState>,
+}
+
+#[derive(Clone)]
+struct AppEditDraft {
+    app_id: String,
+    name: Entity<InputState>,
+    exec_path: Entity<InputState>,
+    default_args: Entity<InputState>,
+    working_dir: Entity<InputState>,
+    aliases: Entity<InputState>,
+    // 新增启动方案子表单
+    prof_label: Entity<InputState>,
+    prof_args: Entity<InputState>,
+    prof_cwd: Entity<InputState>,
+    prof_elevate: bool,
+    prof_multi_file: MultiFileStrategy,
+}
+
+struct ConsoleView<A: ConsoleActions> {
+    actions: A,
+    active_tab: ConsoleTab,
+    rules_subtab: RulesSubTab,
+
+    apps: Vec<AppEntry>,
+    icons: HashMap<String, Arc<RenderImage>>,
+    rules: Vec<RoutingRule>,
+    url_rules: Vec<UrlRule>,
+    profiles: BTreeMap<String, LaunchProfile>,
+    history: Vec<HistoryRow>,
+    trusted_dirs: Vec<TrustedDirConfig>,
+    discovery: DiscoveryConfig,
+    modifiers: ModifierConfig,
+
+    theme: ThemeMode,
+    layout: PickerLayout,
+    window_pos: WindowPosition,
+    active_profile: String,
+    hotkey: String,
+    quick_preview: bool,
+    autostart: bool,
+    incognito: bool,
+    history_keep_days: u32,
+    classic_menu_installed: bool,
+    com_openwith_installed: bool,
+    com_openwith_error: Option<String>,
+    scanning: bool,
+
+    // 页面搜索与筛选
+    rule_search_input: Entity<InputState>,
+    rule_search: String,
+    rule_filter: RuleFilter,
+
+    app_search_input: Entity<InputState>,
+    app_search: String,
+    app_filter: AppFilter,
+    app_view_mode: AppViewMode,
+
+    history_search_input: Entity<InputState>,
+    history_search: String,
+    history_filter: HistoryFilter,
+
+    // 设置页输入框
+    hotkey_input: Entity<InputState>,
+    profile_input: Entity<InputState>,
+    history_days_input: Entity<InputState>,
+    mod_force_input: Entity<InputState>,
+    mod_secondary_input: Entity<InputState>,
+    mod_elevate_input: Entity<InputState>,
+    ignore_patterns_input: Entity<InputState>,
+
+    // 当前打开的抽屉草稿
+    rule_draft: Option<RuleEditorDraft>,
+    url_rule_draft: Option<UrlRuleEditorDraft>,
+    app_add_draft: Option<AppAddDraft>,
+    app_edit_draft: Option<AppEditDraft>,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn action_label(action: RuleAction) -> &'static str {
+    match action {
+        RuleAction::Open => "静默直开",
+        RuleAction::FilterPicker => "筛选选择器",
+        RuleAction::PinPicker => "置顶候选",
+        RuleAction::BlockWarn => "安全警告拦截",
+    }
+}
+
+fn multi_file_label(mf: MultiFileStrategy) -> &'static str {
+    match mf {
+        MultiFileStrategy::Merge => "合并参数",
+        MultiFileStrategy::Separate => "逐个打开",
+        MultiFileStrategy::M3u8 => "M3U8 列表",
+    }
+}
+
+fn shell_quote_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.contains(' ') {
+                format!("\"{a}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl<A: ConsoleActions> ConsoleView<A> {
+    fn new(init: ConsoleInit, mut actions: A, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let bg_rx = actions.start_initial_icon_load();
+
+        let rule_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索规则名、扩展名、域名或目标应用…"));
+        let app_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用名称、拼音、路径或别名…"));
+        let history_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件路径、链接或打开应用…"));
+
+        let hotkey_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 Alt+O")
+                .default_value(init.hotkey.clone())
+        });
+        let profile_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 dev / work")
+                .default_value(init.active_profile.clone())
+        });
+        let history_days_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("30")
+                .default_value(init.history_keep_days.to_string())
+        });
+        let mod_force_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 Shift")
+                .default_value(init.modifiers.force_picker.clone())
+        });
+        let mod_secondary_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 Alt")
+                .default_value(init.modifiers.secondary_edit.clone())
+        });
+        let mod_elevate_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 Ctrl+Shift")
+                .default_value(init.modifiers.elevate_uac.clone())
+        });
+        let ignore_patterns_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("如 unins*.exe, *setup*.exe")
+                .default_value(init.discovery.ignore_patterns.join(", "))
+        });
+
+        let sub1 = cx.subscribe_in(&rule_search_input, window, |this, state, ev, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.rule_search = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        let sub2 = cx.subscribe_in(&app_search_input, window, |this, state, ev, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.app_search = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        let sub3 = cx.subscribe_in(&history_search_input, window, |this, state, ev, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.history_search = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+
+        let initial_tab = match std::env::var("PYLAIOS_INITIAL_TAB")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "rules" => ConsoleTab::Rules,
+            "history" => ConsoleTab::History,
+            "settings" => ConsoleTab::Settings,
+            _ => ConsoleTab::Apps,
+        };
+        let initial_theme = match std::env::var("PYLAIOS_TEST_THEME")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "dark" => ThemeMode::Dark,
+            "light" => ThemeMode::Light,
+            "system" => ThemeMode::System,
+            _ => init.theme,
+        };
+
+        let view = Self {
+            actions,
+            active_tab: initial_tab,
+            rules_subtab: RulesSubTab::Files,
+            apps: init.apps,
+            icons: HashMap::new(),
+            rules: init.rules,
+            url_rules: init.url_rules,
+            profiles: init.profiles,
+            history: init.history,
+            trusted_dirs: init.trusted_dirs,
+            discovery: init.discovery,
+            modifiers: init.modifiers,
+            theme: initial_theme,
+            layout: init.layout,
+            window_pos: init.window_pos,
+            active_profile: init.active_profile,
+            hotkey: init.hotkey,
+            quick_preview: init.quick_preview,
+            autostart: init.autostart,
+            incognito: init.incognito,
+            history_keep_days: init.history_keep_days,
+            classic_menu_installed: init.classic_menu_installed,
+            com_openwith_installed: init.com_openwith_installed,
+            com_openwith_error: init.com_openwith_error,
+            scanning: false,
+            rule_search_input,
+            rule_search: String::new(),
+            rule_filter: RuleFilter::All,
+            app_search_input,
+            app_search: String::new(),
+            app_filter: AppFilter::All,
+            app_view_mode: AppViewMode::List,
+            history_search_input,
+            history_search: String::new(),
+            history_filter: HistoryFilter::All,
+            hotkey_input,
+            profile_input,
+            history_days_input,
+            mod_force_input,
+            mod_secondary_input,
+            mod_elevate_input,
+            ignore_patterns_input,
+            rule_draft: None,
+            url_rule_draft: None,
+            app_add_draft: None,
+            app_edit_draft: None,
+            _subscriptions: vec![sub1, sub2, sub3],
+        };
+
+        if let Some(rx) = bg_rx {
+            Self::spawn_bg_receiver(rx, cx);
+        }
+        view
+    }
+
+    fn spawn_bg_receiver(rx: Receiver<ConsoleBgEvent>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let bg = cx.background_executor().spawn(async move { rx.recv().ok() });
+            if let Some(ev) = bg.await {
+                let _ = this.update(cx, |view, cx| {
+                    match ev {
+                        ConsoleBgEvent::IconsLoaded { icons, .. } => {
+                            view.icons.extend(cached_icons_to_images(&icons));
+                        }
+                        ConsoleBgEvent::RescanFinished {
+                            apps,
+                            icons,
+                            history,
+                            ..
+                        } => {
+                            view.apps = apps;
+                            view.icons = cached_icons_to_images(&icons);
+                            view.history = history;
+                            view.scanning = false;
+                        }
+                        ConsoleBgEvent::Banner { .. } => {
+                            view.scanning = false;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn notify_ok(&self, msg: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(Notification::success(msg), cx);
+    }
+
+    fn notify_err(&self, msg: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(Notification::error(msg), cx);
+    }
+
+    fn resolve_target_display(&self, raw: &str) -> (String, Option<Arc<RenderImage>>) {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix("app:")
+            .or_else(|| trimmed.strip_prefix("profile:"))
+            .unwrap_or(trimmed);
+        if let Some(prof) = self.profiles.get(stripped) {
+            let icon = self.icons.get(&prof.app_id).cloned();
+            return (format!("{} [方案]", prof.label), icon);
+        }
+        if let Some(app) = self
+            .apps
+            .iter()
+            .find(|a| a.id == stripped || a.id == trimmed || a.name.eq_ignore_ascii_case(stripped))
+        {
+            return (app.name.clone(), self.icons.get(&app.id).cloned());
+        }
+        (trimmed.to_string(), None)
+    }
+
+    fn render_app_icon_box(&self, app_id: &str, name: &str, size: f32, pal: Palette) -> AnyElement {
+        if let Some(icon) = self.icons.get(app_id) {
+            div()
+                .size(px(size))
+                .rounded(px(10.))
+                .bg(pal.surface_bg)
+                .border_1()
+                .border_color(pal.border_subtle)
+                .shadow_xs()
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .child(img(icon.clone()).size(px(size - 8.)).rounded(px(5.)))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(size))
+                .rounded(px(10.))
+                .bg(pal.subtle_bg)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.ink_primary)
+                .child(build_monogram(name))
+                .into_any_element()
+        }
+    }
+
+    pub(super) fn has_active_subpage(&self) -> bool {
+        self.rule_draft.is_some()
+            || self.url_rule_draft.is_some()
+            || self.app_add_draft.is_some()
+            || self.app_edit_draft.is_some()
+    }
+
+    pub(super) fn close_active_drawer(&mut self, cx: &mut Context<Self>) {
+        self.rule_draft = None;
+        self.url_rule_draft = None;
+        self.app_add_draft = None;
+        self.app_edit_draft = None;
+        cx.notify();
+    }
+
+    /// 在右侧主内容区域渲染当前打开的独立子页面（编辑应用 / 添加应用 / 文件规则 / 网址规则）。
+    fn render_active_subpage(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = cx.entity().clone();
+        let (back_label, title, subtitle, body, actions): (
+            &'static str,
+            String,
+            &'static str,
+            AnyElement,
+            AnyElement,
+        ) = if let Some(draft) = self.app_edit_draft.as_ref() {
+            let app_opt = self.apps.iter().find(|a| a.id == draft.app_id);
+            let title = app_opt
+                .map(|a| format!("编辑应用 · {}", a.name))
+                .unwrap_or_else(|| "编辑应用".to_string());
+            let is_manual = app_opt.is_some_and(|a| a.source == AppSourceKind::Manual);
+            let id_del = draft.app_id.clone();
+            let id_launch = draft.app_id.clone();
+            let body = self.render_edit_app_body(view.clone(), cx);
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .when(is_manual, |el| {
+                    el.child(
+                        Button::new("edit-app-del")
+                            .danger()
+                            .label("删除应用")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                match this.actions.delete_manual_app(&id_del) {
+                                    Ok(apps) => {
+                                        this.apps = apps;
+                                        this.close_active_drawer(cx);
+                                        this.notify_ok("已删除手动应用", window, cx);
+                                    }
+                                    Err(err) => this.notify_err(err, window, cx),
+                                }
+                            })),
+                    )
+                })
+                .child(Button::new("edit-app-run").label("立即启动").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        if let Err(err) = this.actions.launch_app_directly(&id_launch, None) {
+                            this.notify_err(err, window, cx);
+                        }
+                    }),
+                ))
+                .child(Button::new("edit-app-cancel").label("取消").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.close_active_drawer(cx);
+                    }),
+                ))
+                .child(
+                    Button::new("edit-app-save")
+                        .primary()
+                        .label("保存修改")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit_edit_app(window, cx);
+                        })),
+                )
+                .into_any_element();
+            (
+                "返回应用库",
+                title,
+                "修改应用基础属性、启动参数、搜索别名与多启动方案",
+                body,
+                actions,
+            )
+        } else if self.app_add_draft.is_some() {
+            let body = self.render_add_app_body(cx);
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(Button::new("add-app-cancel").label("取消").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.close_active_drawer(cx);
+                    }),
+                ))
+                .child(
+                    Button::new("add-app-submit")
+                        .primary()
+                        .label("添加到应用库")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit_add_app(window, cx);
+                        })),
+                )
+                .into_any_element();
+            (
+                "返回应用库",
+                "添加应用到应用库".to_string(),
+                "手动登记本地可执行程序，支持自定义启动参数与搜索别名",
+                body,
+                actions,
+            )
+        } else if let Some(draft) = self.rule_draft.as_ref() {
+            let title = if draft.editing_index.is_some() {
+                "编辑文件路由规则"
+            } else {
+                "新建文件路由规则"
+            }
+            .to_string();
+            let body = self.render_rule_editor_body(view.clone(), cx);
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(Button::new("rule-cancel").label("取消").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.close_active_drawer(cx);
+                    }),
+                ))
+                .child(
+                    Button::new("rule-save")
+                        .primary()
+                        .label("保存规则")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit_rule_draft(window, cx);
+                        })),
+                )
+                .into_any_element();
+            (
+                "返回路由规则",
+                title,
+                "按文件扩展名、路径或目录条件自动分流到指定应用",
+                body,
+                actions,
+            )
+        } else {
+            let draft = self.url_rule_draft.as_ref()?;
+            let title = if draft.editing_index.is_some() {
+                "编辑网址路由规则"
+            } else {
+                "新建网址路由规则"
+            }
+            .to_string();
+            let body = self.render_url_rule_editor_body(view, cx);
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(Button::new("url-cancel").label("取消").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.close_active_drawer(cx);
+                    }),
+                ))
+                .child(
+                    Button::new("url-save")
+                        .primary()
+                        .label("保存网址规则")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit_url_rule_draft(window, cx);
+                        })),
+                )
+                .into_any_element();
+            (
+                "返回路由规则",
+                title,
+                "按域名与路径分流不同浏览器，并支持剥离追踪参数",
+                body,
+                actions,
+            )
+        };
+
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .bg(pal.page_bg)
+                .flex()
+                .flex_col()
+                // 固定顶部返回栏与操作栏
+                .child(
+                    div()
+                        .px(px(32.))
+                        .pt(px(18.))
+                        .pb(px(16.))
+                        .border_b_1()
+                        .border_color(pal.border_subtle)
+                        .bg(pal.page_bg)
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(760.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .child(
+                                    div().flex().items_center().child(
+                                        div()
+                                            .id("subpage-back-btn")
+                                            .group("subpage-back-grp")
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .ml(px(-8.))
+                                            .rounded(px(7.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .hover(|s| s.bg(pal.hover_bg))
+                                            .tooltip(|window, cx| {
+                                                pylaios_tooltip("返回列表（Esc）", window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_active_drawer(cx);
+                                            }))
+                                            .child(lucide_icon_hover(
+                                                LucideIcon::ArrowLeft,
+                                                14.0,
+                                                pal.ink_muted,
+                                                "subpage-back-grp",
+                                                pal.ink_primary,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.ink_secondary)
+                                                    .child(back_label),
+                                            ),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(16.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(20.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.ink_primary)
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .text_color(pal.ink_muted)
+                                                        .truncate()
+                                                        .child(subtitle),
+                                                ),
+                                        )
+                                        .child(actions),
+                                ),
+                        ),
+                )
+                // 独立滚动表单内容区
+                .child(
+                    div()
+                        .id("subpage-body-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .px(px(32.))
+                        .py(px(20.))
+                        .child(div().w_full().max_w(px(760.)).pb(px(28.)).child(body)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // ---------------- 打开抽屉：文件路由规则编辑器 ----------------
+
+}
+
+impl<A: ConsoleActions> Render for ConsoleView<A> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = palette(self.theme);
+        let is_maximized = window.is_maximized();
+
+        div()
+            .size_full()
+            .bg(pal.page_bg)
+            .text_color(pal.ink_primary)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.has_active_subpage() {
+                    this.close_active_drawer(cx);
+                }
+            }))
+            // 完全自定义 44px 一体化顶栏（支持拖拽、双击最大化、Windows 11 原生贴靠菜单与红底悬停关闭按钮）
+            .child(
+                div()
+                    .h(px(44.))
+                    .w_full()
+                    .pl(px(16.))
+                    .pr(px(0.))
+                    .bg(pal.page_bg)
+                    .border_b_1()
+                    .border_color(pal.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .child(
+                        // 左侧可拖拽区域：品牌徽标 + 标题 + 副标题
+                        div()
+                            .id("console-titlebar-drag")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                if ev.click_count == 2 {
+                                    window.zoom_window();
+                                } else {
+                                    window.start_window_move();
+                                }
+                            })
+                            .child(
+                                div()
+                                    .size(px(20.))
+                                    .rounded(px(6.))
+                                    .bg(pal.primary_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.primary_fg)
+                                    .child("P"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_primary)
+                                    .child("Pylaios"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.ink_muted)
+                                    .truncate()
+                                    .child("· 现代应用选择器与本地意图路由器"),
+                            ),
+                    )
+                    // 右侧：快捷操作 + 竖分隔线 + 自定义窗口控制按钮（- □ ×）
+                    .child(
+                        div()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("titlebar-open-picker")
+                                    .mr(px(12.))
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(8.))
+                                    .bg(pal.surface_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.hover_bg))
+                                    .tooltip(|window, cx| {
+                                        pylaios_tooltip("以当前样式立即唤起选择器窗口", window, cx)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Err(err) = this.actions.open_picker_now() {
+                                            this.notify_err(err, window, cx);
+                                        }
+                                    }))
+                                    .child(lucide_icon(LucideIcon::Compass, 13.0, pal.ink_muted))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.ink_secondary)
+                                            .child("预览选择器"),
+                                    ),
+                            )
+                            .child(div().h(px(16.)).w(px(1.)).bg(pal.border).mr(px(4.)))
+                            // 最小化
+                            .child(
+                                div()
+                                    .id("win-ctrl-min")
+                                    .group("win-ctrl-min-grp")
+                                    .w(px(44.))
+                                    .h_full()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(pal.hover_bg))
+                                    .tooltip(|window, cx| pylaios_tooltip("最小化", window, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.minimize_window();
+                                    })
+                                    .child(lucide_icon_hover(
+                                        LucideIcon::Minus,
+                                        14.0,
+                                        pal.ink_secondary,
+                                        "win-ctrl-min-grp",
+                                        pal.ink_primary,
+                                    )),
+                            )
+                            // 最大化 / 向下还原
+                            .child(
+                                div()
+                                    .id("win-ctrl-max")
+                                    .group("win-ctrl-max-grp")
+                                    .w(px(44.))
+                                    .h_full()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(pal.hover_bg))
+                                    .tooltip(move |window, cx| {
+                                        pylaios_tooltip(
+                                            if is_maximized {
+                                                "向下还原"
+                                            } else {
+                                                "最大化"
+                                            },
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.zoom_window();
+                                    })
+                                    .child(lucide_icon_hover(
+                                        if is_maximized {
+                                            LucideIcon::Copy
+                                        } else {
+                                            LucideIcon::Square
+                                        },
+                                        11.5,
+                                        pal.ink_secondary,
+                                        "win-ctrl-max-grp",
+                                        pal.ink_primary,
+                                    )),
+                            )
+                            // 关闭（Windows 11 悬停红底 #E81123）
+                            .child(
+                                div()
+                                    .id("win-ctrl-close")
+                                    .group("win-ctrl-close-grp")
+                                    .w(px(44.))
+                                    .h_full()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgb(0xE81123)))
+                                    .tooltip(|window, cx| pylaios_tooltip("关闭窗口", window, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.remove_window();
+                                    })
+                                    .child(lucide_icon_hover(
+                                        LucideIcon::X,
+                                        15.0,
+                                        pal.ink_secondary,
+                                        "win-ctrl-close-grp",
+                                        rgb(0xFFFFFF).into(),
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(self.render_sidebar(pal, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(pal.page_bg)
+                            .flex()
+                            .child(if let Some(subpage) = self.render_active_subpage(pal, cx) {
+                                subpage
+                            } else {
+                                match self.active_tab {
+                                    ConsoleTab::Apps => self.render_apps_page(pal, cx),
+                                    ConsoleTab::Rules => self.render_rules_page(pal, cx),
+                                    ConsoleTab::History => self.render_history_page(pal, cx),
+                                    ConsoleTab::Settings => self.render_settings_page(pal, cx),
+                                }
+                            }),
+                    ),
+            )
+    }
+}
+
+/// 启动 GPUI 管理后台窗口。
+pub fn run_console_window<A: ConsoleActions>(init: ConsoleInit, actions: A) -> Result<(), String> {
+    let theme = match std::env::var("PYLAIOS_TEST_THEME")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "dark" => ThemeMode::Dark,
+        "light" => ThemeMode::Light,
+        "system" => ThemeMode::System,
+        _ => init.theme,
+    };
+    let init_cell = std::cell::RefCell::new(Some((init, actions)));
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            apply_pylaios_theme(theme, cx);
+
+            let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Pylaios".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(size(px(900.), px(600.))),
+                ..Default::default()
+            };
+
+            let pair = init_cell.borrow_mut().take();
+            gpui_kit::open_window(opts, cx, move |window, cx| {
+                let (init, actions) = pair.expect("console init taken once");
+                cx.new(|cx| ConsoleView::new(init, actions, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+    Ok(())
+}

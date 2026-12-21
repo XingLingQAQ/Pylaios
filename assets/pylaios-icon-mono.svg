@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <!-- Monochrome Windows System Tray & Win11 Context Menu Variant (Swiss Π Gate + Open Door) -->
+  <path
+    d="M 9 54
+       V 12
+       A 3 3 0 0 1 12 9
+       H 52
+       A 3 3 0 0 1 55 12
+       V 54
+       A 2.5 2.5 0 0 1 52.5 56.5
+       H 46.5
+       A 2.5 2.5 0 0 1 44 54
+       V 20
+       H 20
+       V 54
+       A 2.5 2.5 0 0 1 17.5 56.5
+       H 11.5
+       A 2.5 2.5 0 0 1 9 54
+       Z"
+    fill="currentColor"
+  />
+  <path
+    d="M 24 24
+       L 40 28.5
+       V 51.5
+       L 24 56
+       Z"
+    fill="currentColor"
+  />
+</svg>

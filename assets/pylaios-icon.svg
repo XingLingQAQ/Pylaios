@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Tactile Swiss Ceramic Surface -->
+    <linearGradient id="tile-bg" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAFAF8"/>
+      <stop offset="100%" stop-color="#EAEAE5"/>
+    </linearGradient>
+
+    <!-- Matte Architectural Ink -->
+    <linearGradient id="gate-ink" x1="256" y1="118" x2="256" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2025"/>
+      <stop offset="100%" stop-color="#111215"/>
+    </linearGradient>
+
+    <!-- International Signal Vermilion (Open Door Leaf) -->
+    <linearGradient id="door-vermilion" x1="194" y1="196" x2="310" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EF5A32"/>
+      <stop offset="100%" stop-color="#D9421B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle Tile -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#tile-bg)"/>
+
+  <!-- Subtle Tactile Edge & Top Bevel -->
+  <rect x="25" y="25" width="462" height="462" rx="107" stroke="#D4D4CE" stroke-width="2"/>
+  <path d="M 132 26.5 H 380" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-opacity="0.9"/>
+
+  <!-- Pylaios Classical Gate Frame (Π Portal) -->
+  <path
+    d="M 118 380
+       V 136
+       A 16 16 0 0 1 134 120
+       H 378
+       A 16 16 0 0 1 394 136
+       V 380
+       A 12 12 0 0 1 382 392
+       H 346
+       A 12 12 0 0 1 334 380
+       V 184
+       A 4 4 0 0 0 330 180
+       H 182
+       A 4 4 0 0 0 178 184
+       V 380
+       A 12 12 0 0 1 166 392
+       H 130
+       A 12 12 0 0 1 118 380
+       Z"
+    fill="url(#gate-ink)"
+  />
+
+  <!-- Swung-Open Door Leaf (Perspective Threshold) -->
+  <path
+    d="M 196 202
+       A 6 6 0 0 1 203.5 196.2
+       L 304 222.5
+       A 8 8 0 0 1 310 230.2
+       V 359.8
+       A 8 8 0 0 1 304 367.5
+       L 203.5 393.8
+       A 6 6 0 0 1 196 388
+       Z"
+    fill="url(#door-vermilion)"
+  />
+
+  <!-- Minimalist Door Handle Pivot -->
+  <circle cx="282" cy="295" r="9.5" fill="#FAFAF8"/>
+</svg>

@@ -1,0 +1,273 @@
+use super::*;
+
+impl<A: ConsoleActions> ConsoleView<A> {
+    pub(super) fn render_history_page(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let q = self.history_search.trim().to_ascii_lowercase();
+        let rows: Vec<&HistoryRow> = self
+            .history
+            .iter()
+            .filter(|h| match self.history_filter {
+                HistoryFilter::All => true,
+                HistoryFilter::WithExt => !h.ext.trim().is_empty(),
+                HistoryFilter::NoExt => h.ext.trim().is_empty(),
+            })
+            .filter(|h| {
+                if q.is_empty() {
+                    return true;
+                }
+                let (app_name, _) = self.resolve_target_display(&h.app_or_profile_id);
+                h.ext.to_ascii_lowercase().contains(&q)
+                    || h.app_or_profile_id.to_ascii_lowercase().contains(&q)
+                    || app_name.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px(px(28.))
+            .py(px(22.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("打开记录"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_muted)
+                                    .child("按扩展名与目录指纹匿名记录；可一键启动对应应用，或转为自动路由规则"),
+                            ),
+                    )
+                    .child(
+                        Button::new("btn-prune-hist")
+                            .small()
+                            .label("清理过期记录")
+                            .tooltip("按设置中的历史保留天数立即清理过期条目")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                match this.actions.prune_history_now() {
+                                    Ok((del, fresh)) => {
+                                        this.history = fresh;
+                                        this.notify_ok(format!("已清理 {del} 条过期记录"), window, cx);
+                                        cx.notify();
+                                    }
+                                    Err(e) => this.notify_err(e, window, cx),
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.history_search_input).prefix(IconName::Search).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .p(px(3.))
+                            .rounded(px(9.))
+                            .bg(pal.subtle_bg)
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .children(
+                                [
+                                    (HistoryFilter::All, "全部"),
+                                    (HistoryFilter::WithExt, "文件类型"),
+                                    (HistoryFilter::NoExt, "无后缀"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (f, label))| {
+                                    let active = self.history_filter == f;
+                                    div()
+                                        .id(("hfilt", i))
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(7.))
+                                        .cursor_pointer()
+                                        .bg(if active { pal.surface_bg } else { transparent_black() })
+                                        .text_xs()
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active {
+                                            pal.ink_primary
+                                        } else {
+                                            pal.ink_muted
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.history_filter = f;
+                                            cx.notify();
+                                        }))
+                                        .child(label)
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("hist-scroll")
+                    .flex_1()
+                    .overflow_y_scrollbar()
+                    .child(if rows.is_empty() {
+                        div()
+                            .w_full()
+                            .py(px(48.))
+                            .rounded(px(12.))
+                            .bg(pal.surface_bg)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(pal.ink_muted)
+                            .child("暂无打开记录")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .children(rows.into_iter().enumerate().map(|(i, row)| {
+                                let (app_name, _) = self.resolve_target_display(&row.app_or_profile_id);
+                                let app_launch = row
+                                    .app_or_profile_id
+                                    .strip_prefix("app:")
+                                    .unwrap_or(&row.app_or_profile_id)
+                                    .to_string();
+                                let ext_for_rule = row.ext.clone();
+                                let app_for_rule = row.app_or_profile_id.clone();
+                                let ext_label = {
+                                    let s = row.ext.trim().trim_start_matches('.');
+                                    if s.is_empty() {
+                                        "无后缀 / 目录".to_string()
+                                    } else {
+                                        format!("*.{s}")
+                                    }
+                                };
+                                let dir_short: String = row.dir_hash.chars().take(8).collect();
+
+                                div()
+                                    .px(px(10.))
+                                    .py(px(10.))
+                                    .rounded(px(8.))
+                                    .border_b_1()
+                                    .border_color(pal.border_subtle)
+                                    .hover(|s| s.bg(pal.subtle_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate()
+                                                    .child(ext_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(pal.ink_muted)
+                                                    .child(format!(
+                                                        "由 {} 打开 · {} · 目录指纹 {}",
+                                                        app_name,
+                                                        format_unix_relative(row.timestamp),
+                                                        dir_short
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(Button::new(("hist-open", i)).xsmall().ghost().label("启动应用").on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    if let Err(e) = this
+                                                        .actions
+                                                        .launch_app_directly(&app_launch, None)
+                                                    {
+                                                        this.notify_err(e, window, cx);
+                                                    }
+                                                }),
+                                            ))
+                                            .child(Button::new(("hist-rule", i)).xsmall().label("存为规则").tooltip("基于此记录预填扩展名与目标应用新建规则").on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    let ext_clean = {
+                                                        let s = ext_for_rule.trim().trim_start_matches('.');
+                                                        (!s.is_empty()).then(|| s.to_string())
+                                                    };
+                                                    let target_ref = if app_for_rule.starts_with("app:")
+                                                        || app_for_rule.starts_with("profile:")
+                                                    {
+                                                        app_for_rule.clone()
+                                                    } else {
+                                                        format!("app:{app_for_rule}")
+                                                    };
+                                                    let prefill = RoutingRule {
+                                                        name: ext_clean
+                                                            .as_ref()
+                                                            .map(|e| format!(".{e} 文件直开"))
+                                                            .unwrap_or_else(|| "新规则".to_string()),
+                                                        enabled: true,
+                                                        when_profile: vec![],
+                                                        ext: ext_clean.into_iter().collect(),
+                                                        dir_paths: vec![],
+                                                        dir_recursive: true,
+                                                        has_ancestor: vec![],
+                                                        when_process_running: None,
+                                                        zone_id_min: None,
+                                                        min_size: None,
+                                                        file_count: None,
+                                                        mime_prefix: None,
+                                                        action: RuleAction::Open,
+                                                        target: Some(target_ref),
+                                                        candidates: vec![],
+                                                    };
+                                                    this.active_tab = ConsoleTab::Rules;
+                                                    this.rules_subtab = RulesSubTab::Files;
+                                                    this.open_rule_editor_sheet(
+                                                        None,
+                                                        Some(prefill),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )),
+                                    )
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    // ---------------- 页面 4：集成与设置 ----------------
+
+}

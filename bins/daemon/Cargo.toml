@@ -1,0 +1,27 @@
+[package]
+name = "pylaios-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pylaios"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+global-hotkey.workspace = true
+pylaios-core = { path = "../../crates/core" }
+pylaios-discovery = { path = "../../crates/discovery" }
+pylaios-executor = { path = "../../crates/executor" }
+pylaios-ipc = { path = "../../crates/ipc" }
+pylaios-router = { path = "../../crates/router" }
+pylaios-ui = { path = "../../crates/ui" }
+pylaios-win-bridge = { path = "../../crates/win-bridge" }
+sha2.workspace = true
+thiserror.workspace = true
+tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

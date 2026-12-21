@@ -1,0 +1,12 @@
+[package]
+name = "pylaios-win-bridge"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core = "0.58"

@@ -1,0 +1,19 @@
+[package]
+name = "pylaios-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pylaios-core = { path = "../core" }
+notify.workspace = true
+nucleo-matcher.workspace = true
+pinyin.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows.workspace = true
