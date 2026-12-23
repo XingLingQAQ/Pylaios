@@ -3,23 +3,38 @@ use super::*;
 impl<A: ConsoleActions> ConsoleView<A> {
     pub(super) fn render_history_page(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
         let q = self.history_search.trim().to_ascii_lowercase();
-        let rows: Vec<&HistoryRow> = self
+        let mut target_names = HashMap::with_capacity(self.apps.len() + self.profiles.len());
+        for app in &self.apps {
+            target_names.insert(app.id.clone(), app.name.clone());
+        }
+        for (key, profile) in &self.profiles {
+            target_names.insert(key.clone(), format!("{} [方案]", profile.label));
+        }
+        let target_names = std::sync::Arc::new(target_names);
+        let rows: Vec<usize> = self
             .history
             .iter()
-            .filter(|h| match self.history_filter {
+            .enumerate()
+            .filter(|(_, h)| match self.history_filter {
                 HistoryFilter::All => true,
                 HistoryFilter::WithExt => !h.ext.trim().is_empty(),
                 HistoryFilter::NoExt => h.ext.trim().is_empty(),
             })
-            .filter(|h| {
+            .filter(|(_, h)| {
                 if q.is_empty() {
                     return true;
                 }
-                let (app_name, _) = self.resolve_target_display(&h.app_or_profile_id);
+                let key = h
+                    .app_or_profile_id
+                    .strip_prefix("app:")
+                    .or_else(|| h.app_or_profile_id.strip_prefix("profile:"))
+                    .unwrap_or(&h.app_or_profile_id);
+                let app_name = target_names.get(key).map(String::as_str).unwrap_or(key);
                 h.ext.to_ascii_lowercase().contains(&q)
                     || h.app_or_profile_id.to_ascii_lowercase().contains(&q)
                     || app_name.to_ascii_lowercase().contains(&q)
             })
+            .map(|(index, _)| index)
             .collect();
 
         div()
@@ -101,6 +116,15 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                         .rounded(px(7.))
                                         .cursor_pointer()
                                         .bg(if active { pal.surface_bg } else { transparent_black() })
+                                        .when(active, |el| el.shadow_xs())
+                                        .hover(|s| {
+                                            s.bg(if active {
+                                                pal.surface_bg
+                                            } else {
+                                                pal.hover_bg
+                                            })
+                                        })
+                                        .active(|s| s.opacity(0.8))
                                         .text_xs()
                                         .font_weight(if active {
                                             FontWeight::SEMIBOLD
@@ -113,8 +137,11 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                             pal.ink_muted
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.history_filter = f;
-                                            cx.notify();
+                                            if this.history_filter != f {
+                                                this.history_filter = f;
+                                                this.bump_list_anim();
+                                                cx.notify();
+                                            }
                                         }))
                                         .child(label)
                                 }),
@@ -123,9 +150,11 @@ impl<A: ConsoleActions> ConsoleView<A> {
             )
             .child(
                 div()
-                    .id("hist-scroll")
                     .flex_1()
-                    .overflow_y_scrollbar()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
                     .child(if rows.is_empty() {
                         div()
                             .w_full()
@@ -142,12 +171,21 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .child("暂无打开记录")
                             .into_any_element()
                     } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .children(rows.into_iter().enumerate().map(|(i, row)| {
-                                let (app_name, _) = self.resolve_target_display(&row.app_or_profile_id);
+                        uniform_list(
+                            "hist-scroll",
+                            rows.len(),
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                range.map(|i| {
+                                    let row = &this.history[rows[i]];
+                                    let key = row
+                                        .app_or_profile_id
+                                        .strip_prefix("app:")
+                                        .or_else(|| row.app_or_profile_id.strip_prefix("profile:"))
+                                        .unwrap_or(&row.app_or_profile_id);
+                                    let app_name = target_names
+                                        .get(key)
+                                        .cloned()
+                                        .unwrap_or_else(|| key.to_string());
                                 let app_launch = row
                                     .app_or_profile_id
                                     .strip_prefix("app:")
@@ -166,12 +204,16 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                 let dir_short: String = row.dir_hash.chars().take(8).collect();
 
                                 div()
+                                    .id(("hist-row", i))
+                                    .w_full()
+                                    .h(px(62.))
                                     .px(px(10.))
-                                    .py(px(10.))
+                                    .py(px(8.))
                                     .rounded(px(8.))
                                     .border_b_1()
                                     .border_color(pal.border_subtle)
                                     .hover(|s| s.bg(pal.subtle_bg))
+                                    .active(|s| s.bg(pal.hover_bg))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -261,13 +303,22 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                 }),
                                             )),
                                     )
+                                }).collect::<Vec<_>>()
                             }))
-                            .into_any_element()
+                        .size_full()
+                        .flex_1()
+                        .with_animation(
+                            ("hist-list-enter", self.list_anim_seq & 1),
+                            Animation::new(Duration::from_millis(180))
+                                .with_easing(ease_out_cubic)
+                                .with_max_fps(60.0),
+                            |el, t| el.opacity(t),
+                        )
+                        .into_any_element()
                     }),
             )
             .into_any_element()
     }
 
     // ---------------- 页面 4：集成与设置 ----------------
-
 }

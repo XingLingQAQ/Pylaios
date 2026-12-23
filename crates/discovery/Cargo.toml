@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+image.workspace = true
 pylaios-core = { path = "../core" }
 notify.workspace = true
 nucleo-matcher.workspace = true

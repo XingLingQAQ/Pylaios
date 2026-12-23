@@ -57,11 +57,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
             .into_any_element()
     }
 
-    fn render_settings_integration_card(
-        &self,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_settings_integration_card(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
         let view_for_trust = cx.entity().clone();
         div()
             .p(px(16.))
@@ -78,177 +74,183 @@ impl<A: ConsoleActions> ConsoleView<A> {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("系统接管与信任目录"),
             )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(div().text_sm().child("接管未关联文件的「打开方式」"))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(pal.ink_muted)
-                                                            .child("仅写入当前用户注册表（HKCU），关闭即可随时无痕还原"),
-                                                    ),
-                                            )
-                                            .child(
-                                                Switch::new("sw-com-openwith")
-                                                    .checked(self.com_openwith_installed)
-                                                    .tooltip("开启后接管系统未关联文件打开方式，关闭即恢复默认")
-                                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                                        match this.actions.toggle_com_openwith(*checked) {
-                                                            Ok(v) => {
-                                                                this.com_openwith_installed = v;
-                                                                this.com_openwith_error = None;
-                                                                this.notify_ok("打开方式接管状态已更新", window, cx);
-                                                                cx.notify();
-                                                            }
-                                                            Err((v, err_opt, msg)) => {
-                                                                this.com_openwith_installed = v;
-                                                                this.com_openwith_error = err_opt;
-                                                                this.notify_err(msg, window, cx);
-                                                                cx.notify();
-                                                            }
-                                                        }
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(div().text_sm().child("右键菜单添加「使用 Pylaios 打开」"))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(pal.ink_muted)
-                                                            .child("在资源管理器文件/文件夹右键菜单中快速呼出选择器"),
-                                                    ),
-                                            )
-                                            .child(
-                                                Switch::new("sw-classic-menu")
-                                                    .checked(self.classic_menu_installed)
-                                                    .tooltip("在资源管理器右键菜单注册「使用 Pylaios 打开」")
-                                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                                        match this.actions.toggle_classic_menu(*checked) {
-                                                            Ok(v) => {
-                                                                this.classic_menu_installed = v;
-                                                                this.notify_ok("右键菜单状态已更新", window, cx);
-                                                                cx.notify();
-                                                            }
-                                                            Err((v, msg)) => {
-                                                                this.classic_menu_installed = v;
-                                                                this.notify_err(msg, window, cx);
-                                                                cx.notify();
-                                                            }
-                                                        }
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .pt(px(8.))
-                                            .border_t_1()
-                                            .border_color(pal.border_subtle)
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(pal.ink_secondary)
-                                                    .child(format!(
-                                                        "已信任项目目录（.openwith.toml）：{} 个",
-                                                        self.trusted_dirs.len()
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(6.))
-                                                    .child(Button::new("btn-win-defaults").xsmall().ghost().label("系统默认应用设置").tooltip("打开 Windows 系统默认应用设置页").on_click(
-                                                        cx.listener(|this, _, window, cx| {
-                                                            if let Err(e) = this.actions.open_default_apps_settings() {
-                                                                this.notify_err(e, window, cx);
-                                                            }
-                                                        }),
-                                                    ))
-                                                    .child(Button::new("btn-trust-dir").xsmall().label("+ 信任项目目录").tooltip("校验并信任该目录下的 .openwith.toml 项目路由配置").on_click(
-                                                        move |_, window, cx| {
-                                                            let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                                files: false,
-                                                                directories: true,
-                                                                multiple: false,
-                                                                prompt: Some("选择包含 .openwith.toml 的目录".into()),
-                                                            });
-                                                            let v = view_for_trust.clone();
-                                                            window
-                                                                .spawn(cx, async move |cx| {
-                                                                    if let Ok(Ok(Some(paths))) = rx.await
-                                                                        && let Some(dir) = paths.into_iter().next()
-                                                                    {
-                                                                        let s = dir.to_string_lossy().into_owned();
-                                                                        let _ = cx.update(|window, cx| {
-                                                                            v.update(cx, |this, cx| {
-                                                                                match this.actions.trust_directory(&s) {
-                                                                                    Ok((dirs, msg)) => {
-                                                                                        this.trusted_dirs = dirs;
-                                                                                        this.notify_ok(msg, window, cx);
-                                                                                        cx.notify();
-                                                                                    }
-                                                                                    Err(e) => this.notify_err(e, window, cx),
-                                                                                }
-                                                                            });
-                                                                        });
-                                                                    }
-                                                                })
-                                                                .detach();
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .when(!self.trusted_dirs.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.))
-                                                .children(self.trusted_dirs.iter().enumerate().map(|(i, td)| {
-                                                    let raw_dir = td.dir_path.to_string_lossy().into_owned();
-                                                    let raw_rm = raw_dir.clone();
-                                                    div()
-                                                        .px(px(8.))
-                                                        .py(px(6.))
-                                                        .rounded(px(6.))
-                                                        .bg(pal.page_bg)
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .child(div().text_xs().truncate().child(raw_dir))
-                                                        .child(Button::new(("revoke-td", i)).xsmall().danger().label("撤销").on_click(
-                                                            cx.listener(move |this, _, window, cx| {
-                                                                match this.actions.revoke_trusted_dir(&raw_rm) {
-                                                                    Ok((dirs, msg)) => {
-                                                                        this.trusted_dirs = dirs;
-                                                                        this.notify_ok(msg, window, cx);
-                                                                        cx.notify();
-                                                                    }
-                                                                    Err(e) => this.notify_err(e, window, cx),
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().child("接管未关联文件的「打开方式」"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_muted)
+                                    .child("仅写入当前用户注册表（HKCU），关闭即可随时无痕还原"),
+                            ),
+                    )
+                    .child(
+                        Switch::new("sw-com-openwith")
+                            .checked(self.com_openwith_installed)
+                            .tooltip("开启后接管系统未关联文件打开方式，关闭即恢复默认")
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                match this.actions.toggle_com_openwith(*checked) {
+                                    Ok(v) => {
+                                        this.com_openwith_installed = v;
+                                        this.com_openwith_error = None;
+                                        this.notify_ok("打开方式接管状态已更新", window, cx);
+                                        cx.notify();
+                                    }
+                                    Err((v, err_opt, msg)) => {
+                                        this.com_openwith_installed = v;
+                                        this.com_openwith_error = err_opt;
+                                        this.notify_err(msg, window, cx);
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().child("右键菜单添加「使用 Pylaios 打开」"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_muted)
+                                    .child("在资源管理器文件/文件夹右键菜单中快速呼出选择器"),
+                            ),
+                    )
+                    .child(
+                        Switch::new("sw-classic-menu")
+                            .checked(self.classic_menu_installed)
+                            .tooltip("在资源管理器右键菜单注册「使用 Pylaios 打开」")
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                match this.actions.toggle_classic_menu(*checked) {
+                                    Ok(v) => {
+                                        this.classic_menu_installed = v;
+                                        this.notify_ok("右键菜单状态已更新", window, cx);
+                                        cx.notify();
+                                    }
+                                    Err((v, msg)) => {
+                                        this.classic_menu_installed = v;
+                                        this.notify_err(msg, window, cx);
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(pal.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(pal.ink_secondary).child(format!(
+                        "已信任项目目录（.openwith.toml）：{} 个",
+                        self.trusted_dirs.len()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("btn-win-defaults")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("系统默认应用设置")
+                                    .tooltip("打开 Windows 系统默认应用设置页")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Err(e) = this.actions.open_default_apps_settings() {
+                                            this.notify_err(e, window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-trust-dir")
+                                    .xsmall()
+                                    .label("+ 信任项目目录")
+                                    .tooltip("校验并信任该目录下的 .openwith.toml 项目路由配置")
+                                    .on_click(move |_, window, cx| {
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("选择包含 .openwith.toml 的目录".into()),
+                                        });
+                                        let v = view_for_trust.clone();
+                                        window
+                                            .spawn(cx, async move |cx| {
+                                                if let Ok(Ok(Some(paths))) = rx.await
+                                                    && let Some(dir) = paths.into_iter().next()
+                                                {
+                                                    let s = dir.to_string_lossy().into_owned();
+                                                    let _ = cx.update(|window, cx| {
+                                                        v.update(cx, |this, cx| {
+                                                            match this.actions.trust_directory(&s) {
+                                                                Ok((dirs, msg)) => {
+                                                                    this.trusted_dirs = dirs;
+                                                                    this.notify_ok(msg, window, cx);
+                                                                    cx.notify();
                                                                 }
-                                                            }),
-                                                        ))
-                                                })),
-                                        )
-                                    })
+                                                                Err(e) => {
+                                                                    this.notify_err(e, window, cx)
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                    }),
+                            ),
+                    ),
+            )
+            .when(!self.trusted_dirs.is_empty(), |el| {
+                el.child(div().flex().flex_col().gap(px(4.)).children(
+                    self.trusted_dirs.iter().enumerate().map(|(i, td)| {
+                        let raw_dir = td.dir_path.to_string_lossy().into_owned();
+                        let raw_rm = raw_dir.clone();
+                        div()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(pal.page_bg)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().truncate().child(raw_dir))
+                            .child(
+                                Button::new(("revoke-td", i))
+                                    .xsmall()
+                                    .danger()
+                                    .label("撤销")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        match this.actions.revoke_trusted_dir(&raw_rm) {
+                                            Ok((dirs, msg)) => {
+                                                this.trusted_dirs = dirs;
+                                                this.notify_ok(msg, window, cx);
+                                                cx.notify();
+                                            }
+                                            Err(e) => this.notify_err(e, window, cx),
+                                        }
+                                    })),
+                            )
+                    }),
+                ))
+            })
             .into_any_element()
     }
 
@@ -285,13 +287,15 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
-                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("颜色显示模式"))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(pal.ink_muted)
-                                            .child("切换纯白/暗色外观，或自动跟随 Windows 11 系统主题"),
-                                    ),
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("颜色显示模式"),
+                                    )
+                                    .child(div().text_xs().text_color(pal.ink_muted).child(
+                                        "切换纯白/暗色外观，或自动跟随 Windows 11 系统主题",
+                                    )),
                             )
                             .when(self.theme == ThemeMode::System, |el| {
                                 el.child(
@@ -311,191 +315,289 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             }),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .gap(px(10.))
-                            .children(
-                                [
-                                    (ThemeMode::Light, "白天模式", "高明度纯白简约", LucideIcon::Sun),
-                                    (ThemeMode::Dark, "黑暗模式", "低眩光纯黑护眼", LucideIcon::Moon),
-                                    (ThemeMode::System, "跟随系统", "随系统自动切换", LucideIcon::Monitor),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (mode, title, desc, icon))| {
-                                    let active = self.theme == mode;
-                                    let thumb = match mode {
-                                        ThemeMode::Light => div()
-                                            .h(px(44.))
-                                            .w_full()
-                                            .rounded(px(8.))
-                                            .bg(rgb(0xFFFFFF))
-                                            .border_1()
-                                            .border_color(rgb(0xE4E4E7))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .child(
-                                                div()
-                                                    .w(px(34.))
-                                                    .h_full()
-                                                    .bg(rgb(0xF5F5F5))
-                                                    .border_r_1()
-                                                    .border_color(rgb(0xE4E4E7))
-                                                    .p(px(6.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .child(div().h(px(4.)).w_full().rounded(px(99.)).bg(rgb(0xD4D4D8)))
-                                                    .child(div().h(px(3.)).w(px(16.)).rounded(px(99.)).bg(rgb(0xE4E4E7))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .p(px(6.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .justify_between()
-                                                    .child(div().h(px(4.)).w(px(36.)).rounded(px(99.)).bg(rgb(0x27272A)))
-                                                    .child(div().h(px(3.)).w_full().rounded(px(99.)).bg(rgb(0xE4E4E7))),
-                                            )
-                                            .into_any_element(),
-                                        ThemeMode::Dark => div()
-                                            .h(px(44.))
-                                            .w_full()
-                                            .rounded(px(8.))
-                                            .bg(rgb(0x141418))
-                                            .border_1()
-                                            .border_color(rgb(0x27272A))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .child(
-                                                div()
-                                                    .w(px(34.))
-                                                    .h_full()
-                                                    .bg(rgb(0x0E0E11))
-                                                    .border_r_1()
-                                                    .border_color(rgb(0x27272A))
-                                                    .p(px(6.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .child(div().h(px(4.)).w_full().rounded(px(99.)).bg(rgb(0x3F3F46)))
-                                                    .child(div().h(px(3.)).w(px(16.)).rounded(px(99.)).bg(rgb(0x27272A))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .p(px(6.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .justify_between()
-                                                    .child(div().h(px(4.)).w(px(36.)).rounded(px(99.)).bg(rgb(0xE4E4E7)))
-                                                    .child(div().h(px(3.)).w_full().rounded(px(99.)).bg(rgb(0x3F3F46))),
-                                            )
-                                            .into_any_element(),
-                                        ThemeMode::System => div()
-                                            .h(px(44.))
-                                            .w_full()
-                                            .rounded(px(8.))
-                                            .border_1()
-                                            .border_color(pal.border)
-                                            .overflow_hidden()
-                                            .flex()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .h_full()
-                                                    .bg(rgb(0xFFFFFF))
-                                                    .p(px(6.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .justify_between()
-                                                    .child(div().h(px(4.)).w(px(26.)).rounded(px(99.)).bg(rgb(0x27272A)))
-                                                    .child(div().h(px(3.)).w_full().rounded(px(99.)).bg(rgb(0xE4E4E7))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .h_full()
-                                                    .bg(rgb(0x141418))
-                                                    .p(px(6.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .justify_between()
-                                                    .child(div().h(px(4.)).w(px(26.)).rounded(px(99.)).bg(rgb(0xE4E4E7)))
-                                                    .child(div().h(px(3.)).w_full().rounded(px(99.)).bg(rgb(0x3F3F46))),
-                                            )
-                                            .into_any_element(),
-                                    };
-
-                                    div()
-                                        .id(("theme-card", i))
-                                        .flex_1()
-                                        .p(px(10.))
-                                        .rounded(px(11.))
-                                        .cursor_pointer()
-                                        .bg(if active { pal.subtle_bg } else { pal.page_bg })
+                        div().w_full().flex().gap(px(10.)).children(
+                            [
+                                (
+                                    ThemeMode::Light,
+                                    "白天模式",
+                                    "高明度纯白简约",
+                                    LucideIcon::Sun,
+                                ),
+                                (
+                                    ThemeMode::Dark,
+                                    "黑暗模式",
+                                    "低眩光纯黑护眼",
+                                    LucideIcon::Moon,
+                                ),
+                                (
+                                    ThemeMode::System,
+                                    "跟随系统",
+                                    "随系统自动切换",
+                                    LucideIcon::Monitor,
+                                ),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (mode, title, desc, icon))| {
+                                let active = self.theme == mode;
+                                let thumb = match mode {
+                                    ThemeMode::Light => div()
+                                        .h(px(44.))
+                                        .w_full()
+                                        .rounded(px(8.))
+                                        .bg(rgb(0xFFFFFF))
                                         .border_1()
-                                        .border_color(if active { pal.primary_bg } else { pal.border })
-                                        .hover(|s| s.bg(pal.hover_bg))
+                                        .border_color(rgb(0xE4E4E7))
+                                        .overflow_hidden()
                                         .flex()
-                                        .flex_col()
-                                        .gap(px(8.))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Err(e) = this.actions.select_theme(mode) {
-                                                this.notify_err(e, window, cx);
-                                            } else {
-                                                this.theme = mode;
-                                                apply_pylaios_theme(mode, cx);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(thumb)
                                         .child(
                                             div()
+                                                .w(px(34.))
+                                                .h_full()
+                                                .bg(rgb(0xF5F5F5))
+                                                .border_r_1()
+                                                .border_color(rgb(0xE4E4E7))
+                                                .p(px(6.))
                                                 .flex()
-                                                .items_center()
+                                                .flex_col()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .h(px(4.))
+                                                        .w_full()
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0xD4D4D8)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h(px(3.))
+                                                        .w(px(16.))
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0xE4E4E7)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .p(px(6.))
+                                                .flex()
+                                                .flex_col()
                                                 .justify_between()
                                                 .child(
                                                     div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.))
-                                                        .child(lucide_icon(icon, 13.5, pal.ink_secondary))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.5))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(pal.ink_primary)
-                                                                .child(title),
-                                                        ),
+                                                        .h(px(4.))
+                                                        .w(px(36.))
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0x27272A)),
                                                 )
-                                                .when(active, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .size(px(16.))
-                                                            .rounded(px(99.))
-                                                            .bg(pal.primary_bg)
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(lucide_icon(
-                                                                LucideIcon::Check,
-                                                                10.0,
-                                                                pal.primary_fg,
-                                                            )),
-                                                    )
-                                                }),
+                                                .child(
+                                                    div()
+                                                        .h(px(3.))
+                                                        .w_full()
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0xE4E4E7)),
+                                                ),
+                                        )
+                                        .into_any_element(),
+                                    ThemeMode::Dark => div()
+                                        .h(px(44.))
+                                        .w_full()
+                                        .rounded(px(8.))
+                                        .bg(rgb(0x141418))
+                                        .border_1()
+                                        .border_color(rgb(0x27272A))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .child(
+                                            div()
+                                                .w(px(34.))
+                                                .h_full()
+                                                .bg(rgb(0x0E0E11))
+                                                .border_r_1()
+                                                .border_color(rgb(0x27272A))
+                                                .p(px(6.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .h(px(4.))
+                                                        .w_full()
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0x3F3F46)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h(px(3.))
+                                                        .w(px(16.))
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0x27272A)),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
-                                                .text_color(pal.ink_muted)
-                                                .child(desc),
+                                                .flex_1()
+                                                .p(px(6.))
+                                                .flex()
+                                                .flex_col()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .h(px(4.))
+                                                        .w(px(36.))
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0xE4E4E7)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h(px(3.))
+                                                        .w_full()
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0x3F3F46)),
+                                                ),
                                         )
-                                }),
-                            ),
+                                        .into_any_element(),
+                                    ThemeMode::System => div()
+                                        .h(px(44.))
+                                        .w_full()
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .overflow_hidden()
+                                        .flex()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h_full()
+                                                .bg(rgb(0xFFFFFF))
+                                                .p(px(6.))
+                                                .flex()
+                                                .flex_col()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .h(px(4.))
+                                                        .w(px(26.))
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0x27272A)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h(px(3.))
+                                                        .w_full()
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0xE4E4E7)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h_full()
+                                                .bg(rgb(0x141418))
+                                                .p(px(6.))
+                                                .flex()
+                                                .flex_col()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .h(px(4.))
+                                                        .w(px(26.))
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0xE4E4E7)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h(px(3.))
+                                                        .w_full()
+                                                        .rounded(px(99.))
+                                                        .bg(rgb(0x3F3F46)),
+                                                ),
+                                        )
+                                        .into_any_element(),
+                                };
+
+                                div()
+                                    .id(("theme-card", i))
+                                    .flex_1()
+                                    .p(px(10.))
+                                    .rounded(px(11.))
+                                    .cursor_pointer()
+                                    .bg(if active { pal.subtle_bg } else { pal.page_bg })
+                                    .border_1()
+                                    .border_color(if active { pal.primary_bg } else { pal.border })
+                                    .when(active, |el| el.shadow_xs())
+                                    .hover(|s| {
+                                        s.bg(pal.hover_bg)
+                                            .border_color(if active {
+                                                pal.primary_bg
+                                            } else {
+                                                pal.ink_muted
+                                            })
+                                            .shadow_sm()
+                                    })
+                                    .active(|s| s.opacity(0.82))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Err(e) = this.actions.select_theme(mode) {
+                                            this.notify_err(e, window, cx);
+                                        } else {
+                                            this.theme = mode;
+                                            apply_pylaios_theme(mode, cx);
+                                            this.notify_ok(format!("已切换为{title}"), window, cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(thumb)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(lucide_icon(
+                                                        icon,
+                                                        13.5,
+                                                        pal.ink_secondary,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.ink_primary)
+                                                            .child(title),
+                                                    ),
+                                            )
+                                            .when(active, |el| {
+                                                el.child(
+                                                    div()
+                                                        .size(px(16.))
+                                                        .rounded(px(99.))
+                                                        .bg(pal.primary_bg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(lucide_icon(
+                                                            LucideIcon::Check,
+                                                            10.0,
+                                                            pal.primary_fg,
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(pal.ink_muted)
+                                            .child(desc),
+                                    )
+                            }),
+                        ),
                     ),
             )
             // 选择器样式（卡片式直选，无需独立预览按钮）
@@ -512,7 +614,12 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("选择器样式"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("选择器样式"),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -521,152 +628,57 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             ),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .gap(px(10.))
-                            .children(
-                                [
-                                    (PickerLayout::List, "列表样式", "完整路径与 Alt+数字直达", LucideIcon::List),
-                                    (PickerLayout::Grid, "卡片样式", "大图标网格，支持方向键", LucideIcon::LayoutGrid),
-                                    (PickerLayout::Pie, "轮盘样式", "扇区悬停即选，单击直开", LucideIcon::Compass),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (lay, title, desc, icon))| {
-                                    let active = self.layout == lay;
-                                    let preview = match lay {
-                                        PickerLayout::List => div()
-                                            .h(px(62.))
-                                            .w_full()
-                                            .rounded(px(8.))
-                                            .bg(pal.subtle_bg)
-                                            .border_1()
-                                            .border_color(pal.border_subtle)
-                                            .p(px(7.))
-                                            .flex()
-                                            .flex_col()
-                                            .justify_center()
-                                            .gap(px(4.))
-                                            .children((0..3).map(|row_i| {
-                                                div()
-                                                    .w_full()
-                                                    .h(px(13.))
-                                                    .px(px(5.))
-                                                    .rounded(px(4.))
-                                                    .bg(pal.page_bg)
-                                                    .border_1()
-                                                    .border_color(if row_i == 0 {
-                                                        pal.primary_bg
-                                                    } else {
-                                                        pal.border
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.))
-                                                            .child(div().size(px(6.)).rounded(px(2.)).bg(
-                                                                if row_i == 0 { pal.primary_bg } else { pal.border }
-                                                            ))
-                                                            .child(div().h(px(3.)).w(px(38.)).rounded(px(99.)).bg(
-                                                                if row_i == 0 { pal.ink_primary } else { pal.border }
-                                                            )),
-                                                    )
-                                                    .child(div().h(px(4.)).w(px(14.)).rounded(px(2.)).bg(pal.subtle_bg))
-                                            }))
-                                            .into_any_element(),
-                                        PickerLayout::Grid => div()
-                                            .h(px(62.))
-                                            .w_full()
-                                            .rounded(px(8.))
-                                            .bg(pal.subtle_bg)
-                                            .border_1()
-                                            .border_color(pal.border_subtle)
-                                            .p(px(7.))
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(4.))
-                                            .children((0..6).map(|cell_i| {
-                                                div()
-                                                    .w(px(28.))
-                                                    .h(px(21.))
-                                                    .rounded(px(4.))
-                                                    .bg(if cell_i == 0 { pal.primary_bg } else { pal.page_bg })
-                                                    .border_1()
-                                                    .border_color(if cell_i == 0 { pal.primary_bg } else { pal.border })
-                                                    .flex()
-                                                    .flex_col()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .gap(px(2.))
-                                                    .child(div().size(px(6.)).rounded(px(2.)).bg(
-                                                        if cell_i == 0 { pal.primary_fg } else { pal.border }
-                                                    ))
-                                                    .child(div().h(px(2.)).w(px(14.)).rounded(px(99.)).bg(
-                                                        if cell_i == 0 { pal.primary_fg } else { pal.border }
-                                                    ))
-                                            }))
-                                            .into_any_element(),
-                                        PickerLayout::Pie => div()
-                                            .h(px(62.))
-                                            .w_full()
-                                            .rounded(px(8.))
-                                            .bg(pal.subtle_bg)
-                                            .border_1()
-                                            .border_color(pal.border_subtle)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                div()
-                                                    .size(px(46.))
-                                                    .rounded(px(23.))
-                                                    .bg(pal.page_bg)
-                                                    .border_1()
-                                                    .border_color(pal.border)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        div()
-                                                            .size(px(18.))
-                                                            .rounded(px(9.))
-                                                            .bg(pal.primary_bg),
-                                                    ),
-                                            )
-                                            .into_any_element(),
-                                    };
-
-                                    div()
-                                        .id(("layout-card", i))
-                                        .flex_1()
-                                        .p(px(10.))
-                                        .rounded(px(11.))
-                                        .cursor_pointer()
-                                        .bg(if active { pal.subtle_bg } else { pal.page_bg })
+                        div().w_full().flex().gap(px(10.)).children(
+                            [
+                                (
+                                    PickerLayout::List,
+                                    "列表样式",
+                                    "完整路径与 Alt+数字直达",
+                                    LucideIcon::List,
+                                ),
+                                (
+                                    PickerLayout::Grid,
+                                    "卡片样式",
+                                    "大图标网格，支持方向键",
+                                    LucideIcon::LayoutGrid,
+                                ),
+                                (
+                                    PickerLayout::Pie,
+                                    "轮盘样式",
+                                    "扇区悬停即选，单击直开",
+                                    LucideIcon::Compass,
+                                ),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (lay, title, desc, icon))| {
+                                let active = self.layout == lay;
+                                let preview = match lay {
+                                    PickerLayout::List => div()
+                                        .h(px(62.))
+                                        .w_full()
+                                        .rounded(px(8.))
+                                        .bg(pal.subtle_bg)
                                         .border_1()
-                                        .border_color(if active { pal.primary_bg } else { pal.border })
-                                        .hover(|s| s.bg(pal.hover_bg))
+                                        .border_color(pal.border_subtle)
+                                        .p(px(7.))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(8.))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Err(e) = this.actions.select_layout(lay) {
-                                                this.notify_err(e, window, cx);
-                                            } else {
-                                                this.layout = lay;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(preview)
-                                        .child(
+                                        .justify_center()
+                                        .gap(px(4.))
+                                        .children((0..3).map(|row_i| {
                                             div()
+                                                .w_full()
+                                                .h(px(13.))
+                                                .px(px(5.))
+                                                .rounded(px(4.))
+                                                .bg(pal.page_bg)
+                                                .border_1()
+                                                .border_color(if row_i == 0 {
+                                                    pal.primary_bg
+                                                } else {
+                                                    pal.border
+                                                })
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
@@ -674,41 +686,204 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(6.))
-                                                        .child(lucide_icon(icon, 13.5, pal.ink_secondary))
+                                                        .gap(px(4.))
+                                                        .child(
+                                                            div().size(px(6.)).rounded(px(2.)).bg(
+                                                                if row_i == 0 {
+                                                                    pal.primary_bg
+                                                                } else {
+                                                                    pal.border
+                                                                },
+                                                            ),
+                                                        )
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.5))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(pal.ink_primary)
-                                                                .child(title),
+                                                                .h(px(3.))
+                                                                .w(px(38.))
+                                                                .rounded(px(99.))
+                                                                .bg(if row_i == 0 {
+                                                                    pal.ink_primary
+                                                                } else {
+                                                                    pal.border
+                                                                }),
                                                         ),
                                                 )
-                                                .when(active, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .size(px(16.))
-                                                            .rounded(px(99.))
-                                                            .bg(pal.primary_bg)
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(lucide_icon(
-                                                                LucideIcon::Check,
-                                                                10.0,
-                                                                pal.primary_fg,
-                                                            )),
-                                                    )
-                                                }),
-                                        )
+                                                .child(
+                                                    div()
+                                                        .h(px(4.))
+                                                        .w(px(14.))
+                                                        .rounded(px(2.))
+                                                        .bg(pal.subtle_bg),
+                                                )
+                                        }))
+                                        .into_any_element(),
+                                    PickerLayout::Grid => div()
+                                        .h(px(62.))
+                                        .w_full()
+                                        .rounded(px(8.))
+                                        .bg(pal.subtle_bg)
+                                        .border_1()
+                                        .border_color(pal.border_subtle)
+                                        .p(px(7.))
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(4.))
+                                        .children((0..6).map(|cell_i| {
+                                            div()
+                                                .w(px(28.))
+                                                .h(px(21.))
+                                                .rounded(px(4.))
+                                                .bg(if cell_i == 0 {
+                                                    pal.primary_bg
+                                                } else {
+                                                    pal.page_bg
+                                                })
+                                                .border_1()
+                                                .border_color(if cell_i == 0 {
+                                                    pal.primary_bg
+                                                } else {
+                                                    pal.border
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(2.))
+                                                .child(div().size(px(6.)).rounded(px(2.)).bg(
+                                                    if cell_i == 0 {
+                                                        pal.primary_fg
+                                                    } else {
+                                                        pal.border
+                                                    },
+                                                ))
+                                                .child(
+                                                    div().h(px(2.)).w(px(14.)).rounded(px(99.)).bg(
+                                                        if cell_i == 0 {
+                                                            pal.primary_fg
+                                                        } else {
+                                                            pal.border
+                                                        },
+                                                    ),
+                                                )
+                                        }))
+                                        .into_any_element(),
+                                    PickerLayout::Pie => div()
+                                        .h(px(62.))
+                                        .w_full()
+                                        .rounded(px(8.))
+                                        .bg(pal.subtle_bg)
+                                        .border_1()
+                                        .border_color(pal.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .child(
                                             div()
-                                                .text_size(px(11.))
-                                                .text_color(pal.ink_muted)
-                                                .child(desc),
+                                                .size(px(46.))
+                                                .rounded(px(23.))
+                                                .bg(pal.page_bg)
+                                                .border_1()
+                                                .border_color(pal.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .size(px(18.))
+                                                        .rounded(px(9.))
+                                                        .bg(pal.primary_bg),
+                                                ),
                                         )
-                                }),
-                            ),
+                                        .into_any_element(),
+                                };
+
+                                div()
+                                    .id(("layout-card", i))
+                                    .flex_1()
+                                    .p(px(10.))
+                                    .rounded(px(11.))
+                                    .cursor_pointer()
+                                    .bg(if active { pal.subtle_bg } else { pal.page_bg })
+                                    .border_1()
+                                    .border_color(if active { pal.primary_bg } else { pal.border })
+                                    .when(active, |el| el.shadow_xs())
+                                    .hover(|s| {
+                                        s.bg(pal.hover_bg)
+                                            .border_color(if active {
+                                                pal.primary_bg
+                                            } else {
+                                                pal.ink_muted
+                                            })
+                                            .shadow_sm()
+                                    })
+                                    .active(|s| s.opacity(0.82))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Err(e) = this.actions.select_layout(lay) {
+                                            this.notify_err(e, window, cx);
+                                        } else {
+                                            this.layout = lay;
+                                            this.notify_ok(
+                                                format!("默认选择器已切换为{title}"),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(preview)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(lucide_icon(
+                                                        icon,
+                                                        13.5,
+                                                        pal.ink_secondary,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.ink_primary)
+                                                            .child(title),
+                                                    ),
+                                            )
+                                            .when(active, |el| {
+                                                el.child(
+                                                    div()
+                                                        .size(px(16.))
+                                                        .rounded(px(99.))
+                                                        .bg(pal.primary_bg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(lucide_icon(
+                                                            LucideIcon::Check,
+                                                            10.0,
+                                                            pal.primary_fg,
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(pal.ink_muted)
+                                            .child(desc),
+                                    )
+                            }),
+                        ),
                     ),
             )
             // 弹窗位置
@@ -730,12 +905,18 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .xsmall()
                                     .label("屏幕居中")
                                     .tooltip("每次唤起选择器时居中显示在当前屏幕")
-                                    .when(self.window_pos == WindowPosition::ScreenCenter, |b| b.primary())
+                                    .when(self.window_pos == WindowPosition::ScreenCenter, |b| {
+                                        b.primary()
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Err(e) = this.actions.select_window_pos(WindowPosition::ScreenCenter) {
+                                        if let Err(e) = this
+                                            .actions
+                                            .select_window_pos(WindowPosition::ScreenCenter)
+                                        {
                                             this.notify_err(e, window, cx);
                                         } else {
                                             this.window_pos = WindowPosition::ScreenCenter;
+                                            this.notify_ok("选择器位置已设为屏幕居中", window, cx);
                                             cx.notify();
                                         }
                                     })),
@@ -745,172 +926,224 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .xsmall()
                                     .label("跟随鼠标")
                                     .tooltip("每次唤起选择器时就近出现在鼠标指针附近")
-                                    .when(self.window_pos == WindowPosition::CursorNear, |b| b.primary())
+                                    .when(self.window_pos == WindowPosition::CursorNear, |b| {
+                                        b.primary()
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Err(e) = this.actions.select_window_pos(WindowPosition::CursorNear) {
+                                        if let Err(e) = this
+                                            .actions
+                                            .select_window_pos(WindowPosition::CursorNear)
+                                        {
                                             this.notify_err(e, window, cx);
                                         } else {
                                             this.window_pos = WindowPosition::CursorNear;
+                                            this.notify_ok("选择器位置已设为跟随鼠标", window, cx);
                                             cx.notify();
                                         }
                                     })),
                             ),
                     ),
             )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(16.))
-                                            .child(
-                                                Checkbox::new("chk-preview")
-                                                    .label("文件信息快捷预览")
-                                                    .tooltip("在选择器顶部展示文件类型与体积等元数据")
-                                                    .checked(self.quick_preview)
-                                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                                        if let Err(e) = this.actions.toggle_quick_preview(*checked) {
-                                                            this.notify_err(e, window, cx);
-                                                        } else {
-                                                            this.quick_preview = *checked;
-                                                            cx.notify();
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                Checkbox::new("chk-autostart")
-                                                    .label("开机自动启动")
-                                                    .checked(self.autostart)
-                                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                                        match this.actions.toggle_autostart(*checked) {
-                                                            Ok(v) => {
-                                                                this.autostart = v;
-                                                                cx.notify();
-                                                            }
-                                                            Err((v, e)) => {
-                                                                this.autostart = v;
-                                                                this.notify_err(e, window, cx);
-                                                                cx.notify();
-                                                            }
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                Checkbox::new("chk-incognito")
-                                                    .label("无痕模式（不记历史）")
-                                                    .tooltip("开启后不再记录文件打开历史与频率排序")
-                                                    .checked(self.incognito)
-                                                    .on_click(cx.listener(|this, checked, window, cx| {
-                                                        if let Err(e) = this.actions.toggle_incognito(*checked) {
-                                                            this.notify_err(e, window, cx);
-                                                        } else {
-                                                            this.incognito = *checked;
-                                                            cx.notify();
-                                                        }
-                                                    })),
-                                            ),
-                                    )
-                                    // 全局快捷键 / 场景 / 历史天数
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(10.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .child(div().text_xs().text_color(pal.ink_secondary).child("全局快捷键"))
-                                                    .child(Input::new(&self.hotkey_input)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .child(div().text_xs().text_color(pal.ink_secondary).child("当前活跃场景"))
-                                                    .child(Input::new(&self.profile_input)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(110.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .child(div().text_xs().text_color(pal.ink_secondary).child("历史保留天数"))
-                                                    .child(Input::new(&self.history_days_input)),
-                                            ),
-                                    )
-                                    // 修饰键配置
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(10.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .child(div().text_xs().text_color(pal.ink_secondary).child("强制弹选择器修饰键"))
-                                                    .child(Input::new(&self.mod_force_input)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .child(div().text_xs().text_color(pal.ink_secondary).child("副编辑器修饰键"))
-                                                    .child(Input::new(&self.mod_secondary_input)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.))
-                                                    .child(div().text_xs().text_color(pal.ink_secondary).child("管理员提权修饰键"))
-                                                    .child(Input::new(&self.mod_elevate_input)),
-                                            ),
-                                    )
-                                    .child(
-                                        div().flex().justify_end().child(
-                                            Button::new("btn-save-general")
-                                                .small()
-                                                .primary()
-                                                .label("保存快捷键与修饰键设置")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    let hk = this.hotkey_input.read(cx).value().trim().to_string();
-                                                    let prof = this.profile_input.read(cx).value().trim().to_string();
-                                                    let days_raw = this.history_days_input.read(cx).value().trim().to_string();
-                                                    let days = days_raw.parse::<u32>().unwrap_or(this.history_keep_days);
-                                                    let mods = ModifierConfig {
-                                                        force_picker: this.mod_force_input.read(cx).value().trim().to_string(),
-                                                        secondary_edit: this.mod_secondary_input.read(cx).value().trim().to_string(),
-                                                        elevate_uac: this.mod_elevate_input.read(cx).value().trim().to_string(),
-                                                    };
-                                                    let res = this
-                                                        .actions
-                                                        .update_hotkey(&hk)
-                                                        .and_then(|_| this.actions.update_active_profile(&prof))
-                                                        .and_then(|_| this.actions.update_history_days(days))
-                                                        .and_then(|_| this.actions.update_modifiers(mods.clone()));
-                                                    match res {
-                                                        Ok(()) => {
-                                                            this.hotkey = hk;
-                                                            this.active_profile = prof;
-                                                            this.history_keep_days = days;
-                                                            this.modifiers = mods;
-                                                            this.notify_ok("快捷键与修饰键设置已保存", window, cx);
-                                                            cx.notify();
-                                                        }
-                                                        Err(e) => this.notify_err(e, window, cx),
-                                                    }
-                                                })),
-                                        ),
-                                    )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        Checkbox::new("chk-preview")
+                            .label("文件信息快捷预览")
+                            .tooltip("在选择器顶部展示文件类型与体积等元数据")
+                            .checked(self.quick_preview)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                if let Err(e) = this.actions.toggle_quick_preview(*checked) {
+                                    this.notify_err(e, window, cx);
+                                } else {
+                                    this.quick_preview = *checked;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("chk-autostart")
+                            .label("开机自动启动")
+                            .checked(self.autostart)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                match this.actions.toggle_autostart(*checked) {
+                                    Ok(v) => {
+                                        this.autostart = v;
+                                        cx.notify();
+                                    }
+                                    Err((v, e)) => {
+                                        this.autostart = v;
+                                        this.notify_err(e, window, cx);
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("chk-incognito")
+                            .label("无痕模式（不记历史）")
+                            .tooltip("开启后不再记录文件打开历史与频率排序")
+                            .checked(self.incognito)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                if let Err(e) = this.actions.toggle_incognito(*checked) {
+                                    this.notify_err(e, window, cx);
+                                } else {
+                                    this.incognito = *checked;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            // 全局快捷键 / 场景 / 历史天数
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_secondary)
+                                    .child("全局快捷键"),
+                            )
+                            .child(Input::new(&self.hotkey_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_secondary)
+                                    .child("当前活跃场景"),
+                            )
+                            .child(Input::new(&self.profile_input)),
+                    )
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_secondary)
+                                    .child("历史保留天数"),
+                            )
+                            .child(Input::new(&self.history_days_input)),
+                    ),
+            )
+            // 修饰键配置
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_secondary)
+                                    .child("强制弹选择器修饰键"),
+                            )
+                            .child(Input::new(&self.mod_force_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_secondary)
+                                    .child("副编辑器修饰键"),
+                            )
+                            .child(Input::new(&self.mod_secondary_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_secondary)
+                                    .child("管理员提权修饰键"),
+                            )
+                            .child(Input::new(&self.mod_elevate_input)),
+                    ),
+            )
+            .child(
+                div().flex().justify_end().child(
+                    Button::new("btn-save-general")
+                        .small()
+                        .primary()
+                        .label("保存快捷键与修饰键设置")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let hk = this.hotkey_input.read(cx).value().trim().to_string();
+                            let prof = this.profile_input.read(cx).value().trim().to_string();
+                            let days_raw =
+                                this.history_days_input.read(cx).value().trim().to_string();
+                            let days = days_raw.parse::<u32>().unwrap_or(this.history_keep_days);
+                            let mods = ModifierConfig {
+                                force_picker: this
+                                    .mod_force_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string(),
+                                secondary_edit: this
+                                    .mod_secondary_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string(),
+                                elevate_uac: this
+                                    .mod_elevate_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string(),
+                            };
+                            let res = this
+                                .actions
+                                .update_hotkey(&hk)
+                                .and_then(|_| this.actions.update_active_profile(&prof))
+                                .and_then(|_| this.actions.update_history_days(days))
+                                .and_then(|_| this.actions.update_modifiers(mods.clone()));
+                            match res {
+                                Ok(()) => {
+                                    this.hotkey = hk;
+                                    this.active_profile = prof;
+                                    this.history_keep_days = days;
+                                    this.modifiers = mods;
+                                    this.notify_ok("快捷键与修饰键设置已保存", window, cx);
+                                    cx.notify();
+                                }
+                                Err(e) => this.notify_err(e, window, cx),
+                            }
+                        })),
+                ),
+            )
             .into_any_element()
     }
 
@@ -931,154 +1164,166 @@ impl<A: ConsoleActions> ConsoleView<A> {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("应用扫描来源与绿色目录"),
             )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(16.))
-                                            .child(
-                                                Checkbox::new("sc-start")
-                                                    .label("开始菜单")
-                                                    .checked(self.discovery.scan_start_menu)
-                                                    .on_click(cx.listener(|this, c, _, cx| {
-                                                        this.discovery.scan_start_menu = *c;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                Checkbox::new("sc-reg")
-                                                    .label("系统安装注册表")
-                                                    .checked(self.discovery.scan_registry)
-                                                    .on_click(cx.listener(|this, c, _, cx| {
-                                                        this.discovery.scan_registry = *c;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                Checkbox::new("sc-scoop")
-                                                    .label("Scoop 应用")
-                                                    .checked(self.discovery.scan_scoop)
-                                                    .on_click(cx.listener(|this, c, _, cx| {
-                                                        this.discovery.scan_scoop = *c;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                Checkbox::new("sc-path")
-                                                    .label("PATH 环境变量")
-                                                    .checked(self.discovery.scan_path)
-                                                    .on_click(cx.listener(|this, c, _, cx| {
-                                                        this.discovery.scan_path = *c;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(pal.ink_secondary)
-                                                            .child("自定义绿色软件扫描目录"),
-                                                    )
-                                                    .child(Button::new("add-custom-dir").xsmall().label("+ 添加目录").on_click(
-                                                        move |_, window, cx| {
-                                                            let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                                files: false,
-                                                                directories: true,
-                                                                multiple: false,
-                                                                prompt: Some("选择绿色软件目录".into()),
-                                                            });
-                                                            let v = view_for_dirs.clone();
-                                                            window
-                                                                .spawn(cx, async move |cx| {
-                                                                    if let Ok(Ok(Some(paths))) = rx.await
-                                                                        && let Some(dir) = paths.into_iter().next()
-                                                                    {
-                                                                        let _ = cx.update(|_, cx| {
-                                                                            v.update(cx, |this, cx| {
-                                                                                if !this
-                                                                                    .discovery
-                                                                                    .custom_dirs
-                                                                                    .iter()
-                                                                                    .any(|d| d.path == dir)
-                                                                                {
-                                                                                    this.discovery.custom_dirs.push(
-                                                                                        CustomScanDir {
-                                                                                            path: dir,
-                                                                                            max_depth: 2,
-                                                                                        },
-                                                                                    );
-                                                                                    cx.notify();
-                                                                                }
-                                                                            });
-                                                                        });
-                                                                    }
-                                                                })
-                                                                .detach();
-                                                        },
-                                                    )),
-                                            )
-                                            .children(self.discovery.custom_dirs.iter().enumerate().map(|(i, d)| {
-                                                div()
-                                                    .px(px(8.))
-                                                    .py(px(6.))
-                                                    .rounded(px(6.))
-                                                    .bg(pal.page_bg)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .truncate()
-                                                            .child(d.path.to_string_lossy().into_owned()),
-                                                    )
-                                                    .child(Button::new(("rm-cdir", i)).xsmall().danger().label("移除").on_click(
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            if i < this.discovery.custom_dirs.len() {
-                                                                this.discovery.custom_dirs.remove(i);
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(16.))
+                    .child(
+                        Checkbox::new("sc-start")
+                            .label("开始菜单")
+                            .checked(self.discovery.scan_start_menu)
+                            .on_click(cx.listener(|this, c, _, cx| {
+                                this.discovery.scan_start_menu = *c;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("sc-reg")
+                            .label("系统安装注册表")
+                            .checked(self.discovery.scan_registry)
+                            .on_click(cx.listener(|this, c, _, cx| {
+                                this.discovery.scan_registry = *c;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("sc-scoop")
+                            .label("Scoop 应用")
+                            .checked(self.discovery.scan_scoop)
+                            .on_click(cx.listener(|this, c, _, cx| {
+                                this.discovery.scan_scoop = *c;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("sc-path")
+                            .label("PATH 环境变量")
+                            .checked(self.discovery.scan_path)
+                            .on_click(cx.listener(|this, c, _, cx| {
+                                this.discovery.scan_path = *c;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_secondary)
+                                    .child("自定义绿色软件扫描目录"),
+                            )
+                            .child(
+                                Button::new("add-custom-dir")
+                                    .xsmall()
+                                    .label("+ 添加目录")
+                                    .on_click(move |_, window, cx| {
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("选择绿色软件目录".into()),
+                                        });
+                                        let v = view_for_dirs.clone();
+                                        window
+                                            .spawn(cx, async move |cx| {
+                                                if let Ok(Ok(Some(paths))) = rx.await
+                                                    && let Some(dir) = paths.into_iter().next()
+                                                {
+                                                    let _ = cx.update(|_, cx| {
+                                                        v.update(cx, |this, cx| {
+                                                            if !this
+                                                                .discovery
+                                                                .custom_dirs
+                                                                .iter()
+                                                                .any(|d| d.path == dir)
+                                                            {
+                                                                this.discovery.custom_dirs.push(
+                                                                    CustomScanDir {
+                                                                        path: dir,
+                                                                        max_depth: 2,
+                                                                    },
+                                                                );
                                                                 cx.notify();
                                                             }
-                                                        }),
-                                                    ))
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.))
-                                            .child(div().text_xs().text_color(pal.ink_secondary).child("扫描忽略模式（逗号分隔）"))
-                                            .child(Input::new(&self.ignore_patterns_input)),
-                                    )
-                                    .child(
-                                        div().flex().justify_end().child(
-                                            Button::new("btn-save-disc")
-                                                .small()
-                                                .primary()
-                                                .label("保存扫描配置")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.discovery.ignore_patterns =
-                                                        split_csv(&this.ignore_patterns_input.read(cx).value());
-                                                    match this.actions.update_discovery(this.discovery.clone()) {
-                                                        Ok(()) => {
-                                                            this.notify_ok("应用扫描配置已保存", window, cx);
-                                                            cx.notify();
-                                                        }
-                                                        Err(e) => this.notify_err(e, window, cx),
-                                                    }
-                                                })),
-                                        ),
-                                    )
+                                                        });
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                    }),
+                            ),
+                    )
+                    .children(self.discovery.custom_dirs.iter().enumerate().map(|(i, d)| {
+                        div()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(pal.page_bg)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .child(d.path.to_string_lossy().into_owned()),
+                            )
+                            .child(
+                                Button::new(("rm-cdir", i))
+                                    .xsmall()
+                                    .danger()
+                                    .label("移除")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if i < this.discovery.custom_dirs.len() {
+                                            this.discovery.custom_dirs.remove(i);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.ink_secondary)
+                            .child("扫描忽略模式（逗号分隔）"),
+                    )
+                    .child(Input::new(&self.ignore_patterns_input)),
+            )
+            .child(
+                div().flex().justify_end().child(
+                    Button::new("btn-save-disc")
+                        .small()
+                        .primary()
+                        .label("保存扫描配置")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.discovery.ignore_patterns =
+                                split_csv(&this.ignore_patterns_input.read(cx).value());
+                            match this.actions.update_discovery(this.discovery.clone()) {
+                                Ok(()) => {
+                                    this.notify_ok("应用扫描配置已保存", window, cx);
+                                    cx.notify();
+                                }
+                                Err(e) => this.notify_err(e, window, cx),
+                            }
+                        })),
+                ),
+            )
             .into_any_element()
     }
 }

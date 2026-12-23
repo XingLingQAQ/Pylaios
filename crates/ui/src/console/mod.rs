@@ -8,17 +8,17 @@ mod sidebar;
 
 use crate::build_monogram;
 use crate::theme::{
-    Palette, apply_pylaios_theme, cached_icons_to_images, detect_system_dark_mode,
-    format_unix_relative, lucide_icon, lucide_icon_hover, palette, pylaios_tooltip,
+    Palette, PylaiosAssets, apply_pylaios_theme, cached_icons_into_images, detect_system_dark_mode,
+    ease_out_back, ease_out_cubic, format_unix_relative, lucide_icon, lucide_icon_hover,
+    lucide_icon_spin, palette, pylaios_tooltip,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pylaios_core::{
@@ -29,6 +29,14 @@ use pylaios_discovery::{CachedIcon, HistoryRow, TrustedDirConfig, fuzzy_search_a
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+#[derive(Clone)]
+struct ConsoleToast {
+    seq: u64,
+    ok: bool,
+    msg: SharedString,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleTab {
@@ -195,13 +203,15 @@ pub trait ConsoleActions: 'static {
     fn prune_history_now(&mut self) -> Result<(usize, Vec<HistoryRow>), String>;
 
     // 系统集成 & 信任目录
-    fn trust_directory(&mut self, raw_dir: &str) -> Result<(Vec<TrustedDirConfig>, String), String>;
+    fn trust_directory(&mut self, raw_dir: &str)
+    -> Result<(Vec<TrustedDirConfig>, String), String>;
     fn revoke_trusted_dir(
         &mut self,
         raw_dir: &str,
     ) -> Result<(Vec<TrustedDirConfig>, String), String>;
     fn toggle_classic_menu(&mut self, install: bool) -> Result<bool, (bool, String)>;
-    fn toggle_com_openwith(&mut self, enable: bool) -> Result<bool, (bool, Option<String>, String)>;
+    fn toggle_com_openwith(&mut self, enable: bool)
+    -> Result<bool, (bool, Option<String>, String)>;
     fn open_default_apps_settings(&mut self) -> Result<(), String>;
 
     // 通用偏好、快捷键、修饰键与扫描配置
@@ -332,11 +342,17 @@ struct ConsoleView<A: ConsoleActions> {
     mod_elevate_input: Entity<InputState>,
     ignore_patterns_input: Entity<InputState>,
 
-    // 当前打开的抽屉草稿
+    // 当前打开的子页面草稿
     rule_draft: Option<RuleEditorDraft>,
     url_rule_draft: Option<UrlRuleEditorDraft>,
     app_add_draft: Option<AppAddDraft>,
     app_edit_draft: Option<AppEditDraft>,
+
+    // 交互反馈与转场动画序列
+    toast: Option<ConsoleToast>,
+    toast_seq: u64,
+    page_anim_seq: u64,
+    list_anim_seq: u64,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -383,8 +399,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
     fn new(init: ConsoleInit, mut actions: A, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let bg_rx = actions.start_initial_icon_load();
 
-        let rule_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索规则名、扩展名、域名或目标应用…"));
+        let rule_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索规则名、扩展名、域名或目标应用…")
+        });
         let app_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用名称、拼音、路径或别名…"));
         let history_search_input =
@@ -513,6 +530,10 @@ impl<A: ConsoleActions> ConsoleView<A> {
             url_rule_draft: None,
             app_add_draft: None,
             app_edit_draft: None,
+            toast: None,
+            toast_seq: 0,
+            page_anim_seq: 1,
+            list_anim_seq: 1,
             _subscriptions: vec![sub1, sub2, sub3],
         };
 
@@ -524,12 +545,14 @@ impl<A: ConsoleActions> ConsoleView<A> {
 
     fn spawn_bg_receiver(rx: Receiver<ConsoleBgEvent>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let bg = cx.background_executor().spawn(async move { rx.recv().ok() });
+            let bg = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok() });
             if let Some(ev) = bg.await {
                 let _ = this.update(cx, |view, cx| {
                     match ev {
                         ConsoleBgEvent::IconsLoaded { icons, .. } => {
-                            view.icons.extend(cached_icons_to_images(&icons));
+                            view.icons.extend(cached_icons_into_images(icons));
                         }
                         ConsoleBgEvent::RescanFinished {
                             apps,
@@ -537,13 +560,16 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             history,
                             ..
                         } => {
+                            let cnt = apps.iter().filter(|a| !a.hidden).count();
                             view.apps = apps;
-                            view.icons = cached_icons_to_images(&icons);
+                            view.icons = cached_icons_into_images(icons);
                             view.history = history;
                             view.scanning = false;
+                            view.push_toast(true, format!("扫描完成，共索引 {cnt} 个应用"), cx);
                         }
-                        ConsoleBgEvent::Banner { .. } => {
+                        ConsoleBgEvent::Banner { message, is_error } => {
                             view.scanning = false;
+                            view.push_toast(!is_error, message, cx);
                         }
                     }
                     cx.notify();
@@ -553,12 +579,120 @@ impl<A: ConsoleActions> ConsoleView<A> {
         .detach();
     }
 
-    fn notify_ok(&self, msg: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
-        window.push_notification(Notification::success(msg), cx);
+    pub(super) fn trigger_page_anim(&mut self) {
+        self.page_anim_seq = self.page_anim_seq.wrapping_add(1);
     }
 
-    fn notify_err(&self, msg: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
-        window.push_notification(Notification::error(msg), cx);
+    pub(super) fn bump_page_anim(&mut self) {
+        self.trigger_page_anim();
+    }
+
+    pub(super) fn bump_list_anim(&mut self) {
+        self.list_anim_seq = self.list_anim_seq.wrapping_add(1);
+    }
+
+    fn push_toast(&mut self, ok: bool, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast = Some(ConsoleToast {
+            seq,
+            ok,
+            msg: msg.into(),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast.as_ref().is_some_and(|t| t.seq == seq) {
+                    view.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn notify_ok(
+        &mut self,
+        msg: impl Into<SharedString>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast(true, msg, cx);
+    }
+
+    fn notify_err(
+        &mut self,
+        msg: impl Into<SharedString>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast(false, msg, cx);
+    }
+
+    fn render_toast(&self, pal: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let toast = self.toast.as_ref()?.clone();
+        let (badge_bg, badge_fg, icon_name) = if toast.ok {
+            (pal.success_bg, pal.success_text, LucideIcon::Check)
+        } else {
+            (pal.error_bg, pal.error_text, LucideIcon::CircleX)
+        };
+        Some(
+            div()
+                .id(("console-toast", toast.seq & 1))
+                .absolute()
+                .right(px(24.))
+                .bottom(px(20.))
+                .max_w(px(420.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .bg(pal.surface_bg)
+                .border_1()
+                .border_color(pal.border)
+                .shadow_lg()
+                .cursor_pointer()
+                .hover(|s| s.border_color(pal.ink_muted))
+                .active(|s| s.opacity(0.85))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toast = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .size(px(22.))
+                        .rounded_full()
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(lucide_icon(icon_name, 13.0, badge_fg)),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.ink_primary)
+                        .child(toast.msg),
+                )
+                .with_animation(
+                    ("toast-anim", toast.seq & 1),
+                    Animation::new(Duration::from_millis(220))
+                        .with_easing(ease_out_back)
+                        .with_max_fps(60.0),
+                    |el, delta| {
+                        el.opacity(delta.clamp(0.0, 1.0))
+                            .mb(px(-14.0 * (1.0 - delta)))
+                    },
+                )
+                .into_any_element(),
+        )
     }
 
     fn resolve_target_display(&self, raw: &str) -> (String, Option<Arc<RenderImage>>) {
@@ -624,10 +758,14 @@ impl<A: ConsoleActions> ConsoleView<A> {
     }
 
     pub(super) fn close_active_drawer(&mut self, cx: &mut Context<Self>) {
+        let had = self.has_active_subpage();
         self.rule_draft = None;
         self.url_rule_draft = None;
         self.app_add_draft = None;
         self.app_edit_draft = None;
+        if had {
+            self.trigger_page_anim();
+        }
         cx.notify();
     }
 
@@ -671,18 +809,22 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             })),
                     )
                 })
-                .child(Button::new("edit-app-run").label("立即启动").on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        if let Err(err) = this.actions.launch_app_directly(&id_launch, None) {
-                            this.notify_err(err, window, cx);
-                        }
-                    }),
-                ))
-                .child(Button::new("edit-app-cancel").label("取消").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.close_active_drawer(cx);
-                    }),
-                ))
+                .child(
+                    Button::new("edit-app-run")
+                        .label("立即启动")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Err(err) = this.actions.launch_app_directly(&id_launch, None) {
+                                this.notify_err(err, window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("edit-app-cancel")
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_active_drawer(cx);
+                        })),
+                )
                 .child(
                     Button::new("edit-app-save")
                         .primary()
@@ -706,11 +848,13 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .items_center()
                 .gap(px(8.))
                 .flex_shrink_0()
-                .child(Button::new("add-app-cancel").label("取消").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.close_active_drawer(cx);
-                    }),
-                ))
+                .child(
+                    Button::new("add-app-cancel")
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_active_drawer(cx);
+                        })),
+                )
                 .child(
                     Button::new("add-app-submit")
                         .primary()
@@ -740,11 +884,13 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .items_center()
                 .gap(px(8.))
                 .flex_shrink_0()
-                .child(Button::new("rule-cancel").label("取消").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.close_active_drawer(cx);
-                    }),
-                ))
+                .child(
+                    Button::new("rule-cancel")
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_active_drawer(cx);
+                        })),
+                )
                 .child(
                     Button::new("rule-save")
                         .primary()
@@ -775,11 +921,13 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .items_center()
                 .gap(px(8.))
                 .flex_shrink_0()
-                .child(Button::new("url-cancel").label("取消").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.close_active_drawer(cx);
-                    }),
-                ))
+                .child(
+                    Button::new("url-cancel")
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_active_drawer(cx);
+                        })),
+                )
                 .child(
                     Button::new("url-save")
                         .primary()
@@ -837,6 +985,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                             .items_center()
                                             .gap(px(6.))
                                             .hover(|s| s.bg(pal.hover_bg))
+                                            .active(|s| s.bg(pal.subtle_bg).opacity(0.8))
                                             .tooltip(|window, cx| {
                                                 pylaios_tooltip("返回列表（Esc）", window, cx)
                                             })
@@ -909,7 +1058,6 @@ impl<A: ConsoleActions> ConsoleView<A> {
     }
 
     // ---------------- 打开抽屉：文件路由规则编辑器 ----------------
-
 }
 
 impl<A: ConsoleActions> Render for ConsoleView<A> {
@@ -1010,6 +1158,7 @@ impl<A: ConsoleActions> Render for ConsoleView<A> {
                                     .border_color(pal.border)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(pal.hover_bg))
+                                    .active(|s| s.bg(pal.subtle_bg).opacity(0.85))
                                     .tooltip(|window, cx| {
                                         pylaios_tooltip("以当前样式立即唤起选择器窗口", window, cx)
                                     })
@@ -1143,21 +1292,50 @@ impl<A: ConsoleActions> Render for ConsoleView<A> {
                     .child(self.render_sidebar(pal, cx))
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .bg(pal.page_bg)
                             .flex()
                             .child(if let Some(subpage) = self.render_active_subpage(pal, cx) {
-                                subpage
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .child(subpage)
+                                    .with_animation(
+                                        ("subpage-enter", self.page_anim_seq & 1),
+                                        Animation::new(Duration::from_millis(240))
+                                            .with_easing(ease_out_cubic)
+                                            .with_max_fps(60.0),
+                                        |el, t| el.opacity(t),
+                                    )
+                                    .into_any_element()
                             } else {
-                                match self.active_tab {
+                                let page = match self.active_tab {
                                     ConsoleTab::Apps => self.render_apps_page(pal, cx),
                                     ConsoleTab::Rules => self.render_rules_page(pal, cx),
                                     ConsoleTab::History => self.render_history_page(pal, cx),
                                     ConsoleTab::Settings => self.render_settings_page(pal, cx),
-                                }
-                            }),
+                                };
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .child(page)
+                                    .with_animation(
+                                        ("page-enter", self.page_anim_seq & 1),
+                                        Animation::new(Duration::from_millis(220))
+                                            .with_easing(ease_out_cubic)
+                                            .with_max_fps(60.0),
+                                        |el, t| el.opacity(t),
+                                    )
+                                    .into_any_element()
+                            })
+                            .when_some(self.render_toast(pal, cx), |el, toast| el.child(toast)),
                     ),
             )
     }
@@ -1178,9 +1356,10 @@ pub fn run_console_window<A: ConsoleActions>(init: ConsoleInit, actions: A) -> R
     let init_cell = std::cell::RefCell::new(Some((init, actions)));
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(PylaiosAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_reduce_motion(false);
             apply_pylaios_theme(theme, cx);
 
             let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);

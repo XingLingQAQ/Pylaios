@@ -71,9 +71,11 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .placeholder("如 text/ 或 image/")
                 .default_value(r.mime_prefix.clone().unwrap_or_default())
         });
-        let app_filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选应用或启动方案…"));
+        let app_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选应用或启动方案…"));
 
         self.close_active_drawer(cx);
+        self.bump_page_anim();
         self.rule_draft = Some(RuleEditorDraft {
             editing_index,
             enabled: r.enabled,
@@ -104,10 +106,20 @@ impl<A: ConsoleActions> ConsoleView<A> {
         };
         let pal = palette(self.theme);
         let filter_q = draft.app_filter.read(cx).value().to_string();
-        let pool: Vec<AppEntry> = self.apps.iter().filter(|a| !a.hidden).cloned().collect();
         let filtered_apps: Vec<AppEntry> = if filter_q.trim().is_empty() {
-            pool.into_iter().take(24).collect()
+            self.apps
+                .iter()
+                .filter(|app| !app.hidden)
+                .take(24)
+                .cloned()
+                .collect()
         } else {
+            let pool: Vec<AppEntry> = self
+                .apps
+                .iter()
+                .filter(|app| !app.hidden)
+                .cloned()
+                .collect();
             fuzzy_search_apps(&pool, filter_q.trim())
                 .into_iter()
                 .take(24)
@@ -652,7 +664,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
             pending_dir
         };
         if !pending_norm.is_empty()
-            && !dir_paths.iter().any(|p| p.eq_ignore_ascii_case(&pending_norm))
+            && !dir_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&pending_norm))
         {
             dir_paths.push(pending_norm);
         }
@@ -676,7 +690,10 @@ impl<A: ConsoleActions> ConsoleView<A> {
             } else {
                 None
             },
-            candidates: if matches!(draft.action, RuleAction::FilterPicker | RuleAction::PinPicker) {
+            candidates: if matches!(
+                draft.action,
+                RuleAction::FilterPicker | RuleAction::PinPicker
+            ) {
                 draft.selected_candidates.clone()
             } else {
                 vec![]
@@ -732,9 +749,11 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .placeholder("可选，逗号分隔，如 utm_source, spm, fbclid")
                 .default_value(r.strip_query_params.join(", "))
         });
-        let app_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索浏览器或目标应用…"));
+        let app_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索浏览器或目标应用…"));
 
         self.close_active_drawer(cx);
+        self.bump_page_anim();
         self.url_rule_draft = Some(UrlRuleEditorDraft {
             editing_index,
             enabled: r.enabled,
@@ -756,10 +775,20 @@ impl<A: ConsoleActions> ConsoleView<A> {
         };
         let pal = palette(self.theme);
         let filter_q = draft.app_filter.read(cx).value().to_string();
-        let pool: Vec<AppEntry> = self.apps.iter().filter(|a| !a.hidden).cloned().collect();
         let filtered_apps: Vec<AppEntry> = if filter_q.trim().is_empty() {
-            pool.into_iter().take(24).collect()
+            self.apps
+                .iter()
+                .filter(|app| !app.hidden)
+                .take(24)
+                .cloned()
+                .collect()
         } else {
+            let pool: Vec<AppEntry> = self
+                .apps
+                .iter()
+                .filter(|app| !app.hidden)
+                .cloned()
+                .collect();
             fuzzy_search_apps(&pool, filter_q.trim())
                 .into_iter()
                 .take(24)
@@ -939,5 +968,4 @@ impl<A: ConsoleActions> ConsoleView<A> {
     }
 
     // ---------------- 打开抽屉：手动添加应用 ----------------
-
 }

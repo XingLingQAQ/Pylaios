@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// 图标位图单边硬上限（1024x1024x4 = 4 MiB），防止恶意或损坏 PE 资源触发 OOM。
-pub const MAX_ICON_DIMENSION: u32 = 1024;
+/// 图标缓存 / UI 显示图标最大边长；40px 控件的 64px 资源保留高 DPI 清晰度。
+pub const MAX_ICON_DIMENSION: u32 = 64;
+/// Win32 源 HICON 读取安全上限，过大的源会在入缓存前降采样。
+const MAX_SOURCE_ICON_DIMENSION: u32 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedIcon {
@@ -77,8 +79,7 @@ pub fn extract_app_icon(
 
     let src_h = HSTRING::from(src_path.as_os_str());
     let mut large_icon = HICON::default();
-    let extracted =
-        unsafe { ExtractIconExW(&src_h, icon_index, Some(&mut large_icon), None, 1) };
+    let extracted = unsafe { ExtractIconExW(&src_h, icon_index, Some(&mut large_icon), None, 1) };
 
     let hicon = if extracted > 0 && !large_icon.is_invalid() {
         IconGuard(large_icon)
@@ -112,10 +113,12 @@ pub fn extract_app_icon(
 }
 
 #[cfg(windows)]
-fn hicon_to_rgba(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Result<ExtractedIcon, IconError> {
+fn hicon_to_rgba(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Result<ExtractedIcon, IconError> {
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
-        DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 
@@ -182,11 +185,15 @@ fn hicon_to_rgba(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Resul
     } else {
         bm.bmHeight as u32
     };
-    if width == 0 || height == 0 || width > MAX_ICON_DIMENSION || height > MAX_ICON_DIMENSION {
+    if width == 0
+        || height == 0
+        || width > MAX_SOURCE_ICON_DIMENSION
+        || height > MAX_SOURCE_ICON_DIMENSION
+    {
         return Err(IconError::Win32 {
             op: "hicon_to_rgba",
             detail: format!(
-                "图标位图尺寸超出安全上限 ({width}x{height}，上限 {MAX_ICON_DIMENSION}x{MAX_ICON_DIMENSION})"
+                "图标位图尺寸超出安全上限 ({width}x{height}，上限 {MAX_SOURCE_ICON_DIMENSION}x{MAX_SOURCE_ICON_DIMENSION})"
             ),
         });
     }
@@ -196,12 +203,10 @@ fn hicon_to_rgba(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Resul
             op: "hicon_to_rgba",
             detail: "图标像素数溢出".to_string(),
         })?;
-    let byte_len = pixel_count
-        .checked_mul(4)
-        .ok_or_else(|| IconError::Win32 {
-            op: "hicon_to_rgba",
-            detail: "图标字节缓冲区溢出".to_string(),
-        })?;
+    let byte_len = pixel_count.checked_mul(4).ok_or_else(|| IconError::Win32 {
+        op: "hicon_to_rgba",
+        detail: "图标字节缓冲区溢出".to_string(),
+    })?;
 
     let dc = DcGuard(unsafe { CreateCompatibleDC(HDC::default()) });
     if dc.0.is_invalid() {
@@ -292,10 +297,34 @@ fn hicon_to_rgba(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Resul
         }
     }
 
+    let image =
+        image::RgbaImage::from_raw(width, height, bgra).ok_or_else(|| IconError::Win32 {
+            op: "hicon_to_rgba",
+            detail: "图标像素缓冲区长度与尺寸不匹配".to_string(),
+        })?;
+    let max_dimension = width.max(height);
+    let (width, height, rgba) = if max_dimension > MAX_ICON_DIMENSION {
+        let scaled_width = ((width as u64 * u64::from(MAX_ICON_DIMENSION))
+            / u64::from(max_dimension))
+        .max(1) as u32;
+        let scaled_height = ((height as u64 * u64::from(MAX_ICON_DIMENSION))
+            / u64::from(max_dimension))
+        .max(1) as u32;
+        let scaled = image::imageops::resize(
+            &image,
+            scaled_width,
+            scaled_height,
+            image::imageops::FilterType::Triangle,
+        );
+        (scaled_width, scaled_height, scaled.into_raw())
+    } else {
+        (width, height, image.into_raw())
+    };
+
     Ok(ExtractedIcon {
         width,
         height,
-        rgba: bgra,
+        rgba,
     })
 }
 

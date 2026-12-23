@@ -1,13 +1,12 @@
 use crate::build_monogram;
 use crate::peek::FilePeekInfo;
 use crate::theme::{
-    Palette, apply_pylaios_theme, cached_icons_to_images, lucide_icon, lucide_icon_hover,
-    palette, pylaios_tooltip,
+    Palette, PylaiosAssets, apply_pylaios_theme, cached_icons_into_images, ease_out_cubic,
+    lucide_icon, lucide_icon_hover, palette, pylaios_tooltip,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pylaios_core::{AppEntry, PickerLayout, ThemeMode};
@@ -65,6 +64,7 @@ pub trait PickerActions: 'static {
     fn open_console(&mut self) -> Result<(), String>;
 }
 
+#[derive(Clone)]
 struct PickerVisibleSet {
     apps: Vec<AppEntry>,
     rec_count: usize,
@@ -102,6 +102,7 @@ struct PickerView<A: PickerActions> {
     error_banner: Option<String>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+    visible_cache: Option<Arc<PickerVisibleSet>>,
 }
 
 fn file_icon_for_ext(ext: Option<&str>) -> LucideIcon {
@@ -152,7 +153,15 @@ fn is_browser_app(app: &AppEntry) -> bool {
     let name_lower = app.name.to_ascii_lowercase();
     matches!(
         exe_stem.as_str(),
-        "chrome" | "msedge" | "firefox" | "brave" | "opera" | "vivaldi" | "arc" | "zen" | "iexplore"
+        "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "opera"
+            | "vivaldi"
+            | "arc"
+            | "zen"
+            | "iexplore"
     ) || name_lower.contains("chrome")
         || name_lower.contains("microsoft edge")
         || name_lower.contains("firefox")
@@ -203,7 +212,8 @@ fn classify_file_category(
             }
             if let Some(peek) = file_peek {
                 let badge = peek.kind_badge.as_str();
-                if badge.contains("纯文本") || badge.contains("文本") || badge.contains("UTF-8") {
+                if badge.contains("纯文本") || badge.contains("文本") || badge.contains("UTF-8")
+                {
                     return FileCategory::CodeOrText;
                 }
                 if badge.contains("二进制") {
@@ -217,7 +227,9 @@ fn classify_file_category(
 
 fn category_keywords(cat: FileCategory) -> &'static [&'static str] {
     match cat {
-        FileCategory::Web => &["chrome", "msedge", "edge", "firefox", "brave", "code", "cursor"],
+        FileCategory::Web => &[
+            "chrome", "msedge", "edge", "firefox", "brave", "code", "cursor",
+        ],
         FileCategory::CodeOrText => &[
             "cursor",
             "code",
@@ -254,7 +266,15 @@ fn category_keywords(cat: FileCategory) -> &'static [&'static str] {
             "affinity",
         ],
         FileCategory::Video => &["potplayer", "vlc", "mpv", "mpc", "iina", "media player"],
-        FileCategory::Audio => &["foobar", "potplayer", "vlc", "mpv", "aimp", "musicbee", "media"],
+        FileCategory::Audio => &[
+            "foobar",
+            "potplayer",
+            "vlc",
+            "mpv",
+            "aimp",
+            "musicbee",
+            "media",
+        ],
         FileCategory::Archive => &["7-zip", "7zfm", "winrar", "bandizip", "peazip", "nanazip"],
         FileCategory::Document => &[
             "acrobat",
@@ -396,9 +416,10 @@ fn score_and_partition_apps(
                 exe_stem,
                 app.aliases.join(" ").to_ascii_lowercase()
             );
-            if let Some(kw_pos) = cat_kws.iter().position(|kw| {
-                exe_stem == *kw || name_lower == *kw || hay.contains(kw)
-            }) {
+            if let Some(kw_pos) = cat_kws
+                .iter()
+                .position(|kw| exe_stem == *kw || name_lower == *kw || hay.contains(kw))
+            {
                 score += 95.0 - (kw_pos.min(20) as f64) * 1.5;
             }
         }
@@ -427,7 +448,7 @@ fn score_and_partition_apps(
 
 impl<A: PickerActions> PickerView<A> {
     fn new(init: PickerInit, mut actions: A, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let icons = cached_icons_to_images(&init.initial_icons);
+        let icons = cached_icons_into_images(init.initial_icons);
         let bg_rx = actions.start_icon_loader();
 
         let search_input =
@@ -437,30 +458,36 @@ impl<A: PickerActions> PickerView<A> {
         // 自动聚焦搜索框，唤起即搜
         search_input.focus_handle(cx).focus(window, cx);
 
-        let sub = cx.subscribe_in(&search_input, window, |this, state, event, window, cx| {
-            match event {
-                InputEvent::Change => {
-                    this.search_query = state.read(cx).value().to_string();
-                    this.selected_idx = 0;
-                    this.hovered_idx = None;
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.launch_selected(window, cx);
-                }
-                _ => {}
-            }
-        });
+        let sub =
+            cx.subscribe_in(
+                &search_input,
+                window,
+                |this, state, event, window, cx| match event {
+                    InputEvent::Change => {
+                        this.search_query = state.read(cx).value().to_string();
+                        this.visible_cache = None;
+                        this.selected_idx = 0;
+                        this.hovered_idx = None;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.launch_selected(window, cx);
+                    }
+                    _ => {}
+                },
+            );
 
         // 后台非阻塞接收图标加载结果
         if let Some(rx) = bg_rx {
             cx.spawn(async move |this, cx| {
-                let bg = cx.background_executor().spawn(async move { rx.recv().ok() });
+                let bg = cx
+                    .background_executor()
+                    .spawn(async move { rx.recv().ok() });
                 if let Some(ev) = bg.await {
                     let _ = this.update(cx, |view, cx| {
                         match ev {
                             PickerBgEvent::IconsLoaded { icons, .. } => {
-                                view.icons.extend(cached_icons_to_images(&icons));
+                                view.icons.extend(cached_icons_into_images(icons));
                             }
                             PickerBgEvent::Error(msg) => {
                                 view.error_banner = Some(msg);
@@ -522,6 +549,7 @@ impl<A: PickerActions> PickerView<A> {
             error_banner: None,
             focus_handle,
             _subscriptions: vec![sub],
+            visible_cache: None,
         }
     }
 
@@ -541,7 +569,10 @@ impl<A: PickerActions> PickerView<A> {
         )
     }
 
-    fn visible_apps(&self) -> PickerVisibleSet {
+    fn visible_apps(&mut self) -> Arc<PickerVisibleSet> {
+        if let Some(visible) = &self.visible_cache {
+            return visible.clone();
+        }
         let (recommended, others) = self.partition_apps();
         let rec_ids: HashSet<String> = recommended.iter().map(|a| a.id.clone()).collect();
         let rec_count = recommended.len();
@@ -555,13 +586,15 @@ impl<A: PickerActions> PickerView<A> {
                 .into_iter()
                 .map(|m| m.app.clone())
                 .collect();
-            return PickerVisibleSet {
+            let visible = Arc::new(PickerVisibleSet {
                 apps: matched,
                 rec_count,
                 other_count,
                 rec_ids,
                 is_searching: true,
-            };
+            });
+            self.visible_cache = Some(visible.clone());
+            return visible;
         }
 
         // 若本机确实没有高相关推荐，直接展示全部应用，不再硬凑假推荐
@@ -572,13 +605,15 @@ impl<A: PickerActions> PickerView<A> {
         } else {
             recommended
         };
-        PickerVisibleSet {
+        let visible = Arc::new(PickerVisibleSet {
             apps,
             rec_count,
             other_count,
             rec_ids,
             is_searching: false,
-        }
+        });
+        self.visible_cache = Some(visible.clone());
+        visible
     }
 
     fn launch_app_id(&mut self, app_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -624,12 +659,9 @@ impl<A: PickerActions> PickerView<A> {
             return;
         }
         let now = Instant::now();
-        let is_double = self
-            .last_click
-            .as_ref()
-            .is_some_and(|(prev_id, prev_t)| {
-                prev_id == &app_id && now.duration_since(*prev_t) <= DOUBLE_CLICK_WINDOW
-            });
+        let is_double = self.last_click.as_ref().is_some_and(|(prev_id, prev_t)| {
+            prev_id == &app_id && now.duration_since(*prev_t) <= DOUBLE_CLICK_WINDOW
+        });
         if is_double {
             self.last_click = None;
             self.launch_app_id(&app_id, window, cx);
@@ -671,7 +703,12 @@ impl<A: PickerActions> PickerView<A> {
         }
     }
 
-    fn render_expand_button(&self, other_count: usize, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_expand_button(
+        &self,
+        other_count: usize,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let label = if self.show_all_apps {
             "收起，仅显示推荐应用".to_string()
         } else {
@@ -701,6 +738,7 @@ impl<A: PickerActions> PickerView<A> {
             .text_color(pal.ink_secondary)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_all_apps = !this.show_all_apps;
+                this.visible_cache = None;
                 this.selected_idx = 0;
                 this.hovered_idx = None;
                 cx.notify();
@@ -735,8 +773,8 @@ impl<A: PickerActions> PickerView<A> {
             .border_color(pal.border);
 
         for (i, app) in slots.iter().enumerate() {
-            let angle =
-                (i as f32) * (std::f32::consts::TAU / slot_count as f32) - std::f32::consts::FRAC_PI_2;
+            let angle = (i as f32) * (std::f32::consts::TAU / slot_count as f32)
+                - std::f32::consts::FRAC_PI_2;
             let nx = center + ring_r * angle.cos() - node_w / 2.0;
             let ny = center + ring_r * angle.sin() - node_h / 2.0;
             let is_active = i == active_idx;
@@ -871,22 +909,22 @@ impl<A: PickerActions> PickerView<A> {
             .child(wheel);
 
         if !vis.is_searching && vis.rec_count > 0 && vis.other_count > 0 {
-            wrapper = wrapper.child(
-                div()
-                    .w(px(220.))
-                    .child(self.render_expand_button(vis.other_count, pal, cx)),
-            );
+            wrapper = wrapper.child(div().w(px(220.)).child(self.render_expand_button(
+                vis.other_count,
+                pal,
+                cx,
+            )));
         }
         wrapper.into_any_element()
     }
 
     fn render_grid_layout(
         &self,
-        vis: &PickerVisibleSet,
+        vis: Arc<PickerVisibleSet>,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut col = div().w_full().flex().flex_col().gap(px(10.));
+        let mut col = div().w_full().flex_1().min_h_0().flex().flex_col().gap(px(10.));
 
         if !vis.is_searching {
             let ext_hint = if vis.rec_count == 0 {
@@ -927,96 +965,145 @@ impl<A: PickerActions> PickerView<A> {
             );
         }
 
-        let mut grid = div().w_full().flex().flex_wrap().gap(px(10.));
-        for (i, app) in vis.apps.iter().enumerate() {
-            let is_sel = i == self.selected_idx;
-            let is_rec = vis.rec_ids.contains(&app.id);
-            let app_id = app.id.clone();
-            let shortcut_tag = (i < 9).then(|| format!("{}", i + 1));
+        let visible_apps = vis.clone();
+        let grid = uniform_list(
+            "picker-grid-items",
+            vis.apps.len().div_ceil(3),
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                range
+                    .map(|row_idx| {
+                        let mut row = div().w_full().h(px(152.)).pb(px(10.)).flex().gap(px(10.));
+                        for column in 0..3 {
+                            let i = row_idx * 3 + column;
+                            let Some(app) = visible_apps.apps.get(i) else {
+                                row = row.child(div().flex_1().min_w_0());
+                                continue;
+                            };
+                            let is_sel = i == this.selected_idx;
+                            let is_rec = visible_apps.rec_ids.contains(&app.id);
+                            let app_id = app.id.clone();
+                            let shortcut_tag = (i < 9).then(|| format!("{}", i + 1));
 
-            grid = grid.child(
-                div()
-                    .id(("grid-app", i))
-                    .relative()
-                    .w(px(134.))
-                    .rounded(px(14.))
-                    .p(px(12.))
-                    .bg(pal.surface_bg)
-                    .border_1()
-                    .border_color(if is_sel { pal.primary_bg } else { pal.border })
-                    .hover(|s| s.bg(pal.hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.handle_item_click(i, app_id.clone(), false, window, cx);
-                    }))
-                    .when_some(shortcut_tag, |el, sc| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(7.))
-                                .left(px(8.))
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(5.))
-                                .bg(if is_sel { pal.primary_bg } else { pal.subtle_bg })
-                                .text_size(px(9.5))
-                                .text_color(if is_sel { pal.primary_fg } else { pal.ink_muted })
-                                .child(sc),
-                        )
+                            row = row.child(
+                                div()
+                                    .id(("grid-app", i))
+                                    .relative()
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(14.))
+                                    .p(px(12.))
+                                    .bg(pal.surface_bg)
+                                    .border_1()
+                                    .border_color(if is_sel { pal.primary_bg } else { pal.border })
+                                    .hover(|s| {
+                                        s.bg(pal.hover_bg).border_color(pal.ink_muted).shadow_sm()
+                                    })
+                                    .active(|s| s.bg(pal.subtle_bg).opacity(0.85))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.handle_item_click(
+                                            i,
+                                            app_id.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .when_some(shortcut_tag, |el, sc| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(7.))
+                                                .left(px(8.))
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(if is_sel {
+                                                    pal.primary_bg
+                                                } else {
+                                                    pal.subtle_bg
+                                                })
+                                                .text_size(px(9.5))
+                                                .text_color(if is_sel {
+                                                    pal.primary_fg
+                                                } else {
+                                                    pal.ink_muted
+                                                })
+                                                .child(sc),
+                                        )
+                                    })
+                                    .when(this.show_all_apps && is_rec, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(7.))
+                                                .right(px(8.))
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(pal.subtle_bg)
+                                                .text_size(px(9.5))
+                                                .text_color(pal.ink_muted)
+                                                .child("推荐"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .mt(px(4.))
+                                            .child(this.render_app_icon(app, 38.0, pal)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.ink_primary)
+                                            .truncate()
+                                            .child(app.name.clone()),
+                                    ),
+                            );
+                        }
+                        row
                     })
-                    .when(self.show_all_apps && is_rec, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(7.))
-                                .right(px(8.))
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(5.))
-                                .bg(pal.subtle_bg)
-                                .text_size(px(9.5))
-                                .text_color(pal.ink_muted)
-                                .child("推荐"),
-                        )
-                    })
-                    .child(div().mt(px(4.)).child(self.render_app_icon(app, 38.0, pal)))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_center()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.ink_primary)
-                            .truncate()
-                            .child(app.name.clone()),
-                    ),
-            );
-        }
-
-        col = col.child(grid);
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .flex_1();
+        col = col.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(grid),
+        );
         if !vis.is_searching && vis.rec_count > 0 && vis.other_count > 0 {
             col = col.child(self.render_expand_button(vis.other_count, pal, cx));
         }
 
-        div()
-            .id("picker-grid-scroll")
-            .flex_1()
-            .overflow_y_scrollbar()
-            .child(col)
-            .into_any_element()
+        col.into_any_element()
     }
 
     fn render_list_layout(
         &self,
-        vis: &PickerVisibleSet,
+        vis: Arc<PickerVisibleSet>,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut list = div().w_full().flex().flex_col().gap(px(4.));
+        let mut list = div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.));
 
         if !vis.is_searching {
             let ext_hint = if vis.rec_count == 0 {
@@ -1065,170 +1152,172 @@ impl<A: PickerActions> PickerView<A> {
             );
         }
 
-        for (i, app) in vis.apps.iter().enumerate() {
-            if !vis.is_searching && self.show_all_apps && i == vis.rec_count && vis.rec_count > 0 {
-                list = list.child(
-                    div()
-                        .pt(px(8.))
-                        .pb(px(4.))
-                        .px(px(4.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.ink_muted)
-                                .child("更多应用"),
-                        )
-                        .child(div().flex_1().h(px(1.)).bg(pal.border_subtle)),
-                );
-            }
+        let visible_apps = vis.clone();
+        list = list.child(
+            uniform_list(
+                "picker-list-items",
+                vis.apps.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|i| {
+                            let app = &visible_apps.apps[i];
+                            let is_sel = i == this.selected_idx;
+                            let is_rec = visible_apps.rec_ids.contains(&app.id);
+                            let app_id = app.id.clone();
+                            let app_id_btn = app.id.clone();
+                            let shortcut_tag = (i < 9).then(|| format!("Alt+{}", i + 1));
 
-            let is_sel = i == self.selected_idx;
-            let is_rec = vis.rec_ids.contains(&app.id);
-            let app_id = app.id.clone();
-            let app_id_btn = app.id.clone();
-            let shortcut_tag = (i < 9).then(|| format!("Alt+{}", i + 1));
-
-            list = list.child(
-                div()
-                    .id(("list-app", i))
-                    .relative()
-                    .w_full()
-                    .rounded(px(11.))
-                    .px(px(12.))
-                    .py(px(9.))
-                    .bg(if is_sel { pal.surface_bg } else { pal.page_bg })
-                    .border_1()
-                    .border_color(if is_sel { pal.border } else { pal.border_subtle })
-                    .hover(|s| s.bg(pal.hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.handle_item_click(i, app_id.clone(), false, window, cx);
-                    }))
-                    .when(is_sel, |el| {
-                        el.child(
                             div()
-                                .absolute()
-                                .left(px(0.))
-                                .top(px(8.))
-                                .bottom(px(8.))
-                                .w(px(3.))
-                                .rounded(px(99.))
-                                .bg(pal.primary_bg),
-                        )
-                    })
-                    .child(self.render_app_icon(app, 30.0, pal))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.ink_primary)
-                                            .truncate()
-                                            .child(app.name.clone()),
-                                    )
-                                    .when(is_rec, |el| {
-                                        el.child(
-                                            div()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(pal.primary_bg)
-                                                .text_size(px(9.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.primary_fg)
-                                                .child("推荐"),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(pal.ink_muted)
-                                    .truncate()
-                                    .child(app.exec_path.to_string_lossy().into_owned()),
-                            ),
-                    )
-                    .when_some(shortcut_tag, |el, sc| {
-                        el.child(
-                            div()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .bg(pal.subtle_bg)
+                                .id(("list-app", i))
+                                .h(px(58.))
+                                .relative()
+                                .w_full()
+                                .rounded(px(11.))
+                                .px(px(12.))
+                                .py(px(9.))
+                                .bg(if is_sel { pal.surface_bg } else { pal.page_bg })
                                 .border_1()
-                                .border_color(pal.border_subtle)
-                                .text_size(px(10.5))
-                                .text_color(pal.ink_muted)
-                                .child(sc),
-                        )
-                    })
-                    .child({
-                        let app_name_for_tip = app.name.clone();
-                        div()
-                            .id(("list-open", i))
-                            .px(px(12.))
-                            .py(px(5.))
-                            .rounded(px(8.))
-                            .bg(if is_sel { pal.primary_bg } else { pal.subtle_bg })
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(if is_sel {
-                                    pal.primary_bg
+                                .border_color(if is_sel {
+                                    pal.border
                                 } else {
-                                    pal.hover_bg
+                                    pal.border_subtle
                                 })
-                            })
-                            .tooltip(move |window, cx| {
-                                pylaios_tooltip(
-                                    format!("直接用 {app_name_for_tip} 打开"),
-                                    window,
-                                    cx,
+                                .hover(|s| s.bg(pal.hover_bg).border_color(pal.border))
+                                .active(|s| s.bg(pal.subtle_bg).opacity(0.88))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.handle_item_click(i, app_id.clone(), false, window, cx);
+                                }))
+                                .when(is_sel, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(0.))
+                                            .top(px(8.))
+                                            .bottom(px(8.))
+                                            .w(px(3.))
+                                            .rounded(px(99.))
+                                            .bg(pal.primary_bg),
+                                    )
+                                })
+                                .child(this.render_app_icon(app, 30.0, pal))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.ink_primary)
+                                                        .truncate()
+                                                        .child(app.name.clone()),
+                                                )
+                                                .when(is_rec, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(5.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(pal.primary_bg)
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.primary_fg)
+                                                            .child("推荐"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(pal.ink_muted)
+                                                .truncate()
+                                                .child(
+                                                    app.exec_path.to_string_lossy().into_owned(),
+                                                ),
+                                        ),
                                 )
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_sel {
-                                pal.primary_fg
-                            } else {
-                                pal.ink_secondary
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.launch_app_id(&app_id_btn, window, cx);
-                            }))
-                            .child("打开")
-                    }),
-            );
-        }
+                                .when_some(shortcut_tag, |el, sc| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(5.))
+                                            .bg(pal.subtle_bg)
+                                            .border_1()
+                                            .border_color(pal.border_subtle)
+                                            .text_size(px(10.5))
+                                            .text_color(pal.ink_muted)
+                                            .child(sc),
+                                    )
+                                })
+                                .child({
+                                    let app_name_for_tip = app.name.clone();
+                                    div()
+                                        .id(("list-open", i))
+                                        .px(px(12.))
+                                        .py(px(5.))
+                                        .rounded(px(8.))
+                                        .bg(if is_sel {
+                                            pal.primary_bg
+                                        } else {
+                                            pal.subtle_bg
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(if is_sel { pal.primary_bg } else { pal.hover_bg })
+                                                .opacity(if is_sel { 0.88 } else { 1.0 })
+                                        })
+                                        .active(|s| s.opacity(0.75))
+                                        .tooltip(move |window, cx| {
+                                            pylaios_tooltip(
+                                                format!("直接用 {app_name_for_tip} 打开"),
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_sel {
+                                            pal.primary_fg
+                                        } else {
+                                            pal.ink_secondary
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.launch_app_id(&app_id_btn, window, cx);
+                                        }))
+                                        .child("打开")
+                                })
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .flex_1()
+            .min_h_0(),
+        );
 
         if !vis.is_searching && vis.rec_count > 0 && vis.other_count > 0 {
-            list = list.child(div().pt(px(6.)).child(self.render_expand_button(vis.other_count, pal, cx)));
+            list = list.child(div().pt(px(6.)).child(self.render_expand_button(
+                vis.other_count,
+                pal,
+                cx,
+            )));
         }
 
-        div()
-            .id("picker-list-scroll")
-            .flex_1()
-            .overflow_y_scrollbar()
-            .child(list)
-            .into_any_element()
+        list.into_any_element()
     }
 }
 
@@ -1253,10 +1342,13 @@ impl<A: PickerActions> Render for PickerView<A> {
             String::new()
         };
 
-        let selected_app_short = vis
-            .apps
-            .get(self.selected_idx)
-            .map(|a| a.name.split_whitespace().next().unwrap_or(&a.name).to_string());
+        let selected_app_short = vis.apps.get(self.selected_idx).map(|a| {
+            a.name
+                .split_whitespace()
+                .next()
+                .unwrap_or(&a.name)
+                .to_string()
+        });
         let file_icon = file_icon_for_ext(target_ext.as_deref());
 
         div()
@@ -1321,6 +1413,13 @@ impl<A: PickerActions> Render for PickerView<A> {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
+                    .with_animation(
+                        "picker-window-enter",
+                        Animation::new(Duration::from_millis(200))
+                            .with_easing(ease_out_cubic)
+                            .with_max_fps(60.0),
+                        |el, t| el.opacity(t),
+                    )
                     // 目标文件信息条（左侧可拖拽，右侧“样式设置” + 自定义关闭按钮）
                     .child(
                         div()
@@ -1534,8 +1633,8 @@ impl<A: PickerActions> Render for PickerView<A> {
                     } else {
                         match self.layout {
                             PickerLayout::Pie => self.render_pie_layout(&vis, pal, cx),
-                            PickerLayout::Grid => self.render_grid_layout(&vis, pal, cx),
-                            PickerLayout::List => self.render_list_layout(&vis, pal, cx),
+                            PickerLayout::Grid => self.render_grid_layout(vis.clone(), pal, cx),
+                            PickerLayout::List => self.render_list_layout(vis.clone(), pal, cx),
                         }
                     })
                     // 底部操作栏：胶囊式开关 + 主打开按钮 + 系统默认方式（对齐 React 原型）
@@ -1751,9 +1850,10 @@ pub fn run_picker_window<A: PickerActions>(init: PickerInit, actions: A) -> Resu
     let init_cell = std::cell::RefCell::new(Some((init, actions)));
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(PylaiosAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_reduce_motion(false);
             apply_pylaios_theme(theme, cx);
 
             let bounds = Bounds::centered(None, size(px(624.), px(540.)), cx);
@@ -1805,8 +1905,16 @@ mod tests {
     #[::core::prelude::v1::test]
     fn pdb_never_recommends_browsers() {
         let apps = vec![
-            mock_app("app:chrome", "Google Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            mock_app("app:edge", "Microsoft Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            mock_app(
+                "app:chrome",
+                "Google Chrome",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ),
+            mock_app(
+                "app:edge",
+                "Microsoft Edge",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            ),
             mock_app("app:hxd", "HxD", r"C:\Tools\HxD\HxD.exe"),
         ];
         let peek = FilePeekInfo {
@@ -1863,7 +1971,11 @@ mod tests {
     #[::core::prelude::v1::test]
     fn unknown_ext_with_plain_text_peek_recommends_editors() {
         let apps = vec![
-            mock_app("app:chrome", "Google Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            mock_app(
+                "app:chrome",
+                "Google Chrome",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ),
             mock_app("app:cursor", "Cursor", r"C:\Apps\Cursor\Cursor.exe"),
         ];
         let peek = FilePeekInfo {

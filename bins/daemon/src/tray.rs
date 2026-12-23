@@ -68,6 +68,16 @@ fn build_tray_icon() -> Result<Icon> {
     Icon::from_rgba(rgba, size as u32, size as u32).context("生成托盘图标失败")
 }
 
+/// 通知 Windows 回收后台空闲守护进程的工作集（启动/路由阶段触摸过的临时页面），显著降低常驻 Working Set。
+#[cfg(windows)]
+fn trim_idle_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 fn trigger_selection_route(exe_path: &Path, paths: &StoragePaths) {
     let selected = match capture_foreground_explorer_selection() {
         Ok(items) => items,
@@ -220,14 +230,16 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
             IpcRequest::ShowConsole => {
-                match std::process::Command::new(&exe_bg).arg("console").spawn() {
+                let resp = match std::process::Command::new(&exe_bg).arg("console").spawn() {
                     Ok(_) => IpcResponse::Accepted {
                         message: "已拉起 Pylaios 管理后台".to_string(),
                     },
                     Err(err) => IpcResponse::Error {
                         message: format!("拉起管理后台失败: {err}"),
                     },
-                }
+                };
+                trim_idle_working_set();
+                resp
             }
             IpcRequest::OpenTargets {
                 files,
@@ -251,6 +263,7 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
                         }
                     }
                 })();
+                trim_idle_working_set();
                 match result {
                     Ok(message) => IpcResponse::Accepted { message },
                     Err(err) => IpcResponse::Error {
@@ -277,6 +290,9 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
     let route_sel_id = item_route_sel.id().clone();
     let quit_id = item_quit.id().clone();
 
+    // 启动初始化完成后主动回收空闲工作集，降低无管理后台时的内存占用
+    trim_idle_working_set();
+
     // 5. Win32 事件/消息循环：同时等待内核停止事件与窗口消息，彻底避免退出死等
     let mut msg = MSG::default();
     let mut loop_error: Option<anyhow::Error> = None;
@@ -296,13 +312,16 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
             }
         }
 
+        let mut handled_action = false;
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == console_id {
                 if let Err(err) = std::process::Command::new(exe_path).arg("console").spawn() {
                     eprintln!("[Pylaios] 拉起管理后台失败: {err}");
                 }
+                handled_action = true;
             } else if event.id == route_sel_id {
                 trigger_selection_route(exe_path, paths);
+                handled_action = true;
             } else if event.id == quit_id {
                 // 直接在主线程置位停止标志并跳出消息循环，绝不依赖 PostThreadMessageW
                 stop_flag.store(true, Ordering::Release);
@@ -314,8 +333,13 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
             while let Ok(hk_event) = GlobalHotKeyEvent::receiver().try_recv() {
                 if hk_event.id == target_hk_id && hk_event.state == HotKeyState::Pressed {
                     trigger_selection_route(exe_path, paths);
+                    handled_action = true;
                 }
             }
+        }
+
+        if handled_action {
+            trim_idle_working_set();
         }
 
         if stop_flag.load(Ordering::Acquire) {

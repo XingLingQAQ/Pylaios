@@ -5,6 +5,10 @@ use gpui_kit::assets::IconName as LucideIcon;
 impl<A: ConsoleActions> ConsoleView<A> {
     pub(super) fn render_apps_page(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
         let q = self.app_search.trim();
+        let mut profile_counts = std::collections::HashMap::<String, usize>::new();
+        for profile in self.profiles.values() {
+            *profile_counts.entry(profile.app_id.clone()).or_default() += 1;
+        }
         let enabled_cnt = self.apps.iter().filter(|a| !a.hidden).count();
         let manual_cnt = self
             .apps
@@ -14,32 +18,45 @@ impl<A: ConsoleActions> ConsoleView<A> {
         let profiles_cnt = self
             .apps
             .iter()
-            .filter(|a| !a.hidden && self.profiles.values().any(|p| p.app_id == a.id))
+            .filter(|a| !a.hidden && profile_counts.contains_key(&a.id))
             .count();
         let hidden_cnt = self.apps.iter().filter(|a| a.hidden).count();
 
-        let pool: Vec<AppEntry> = self
-            .apps
-            .iter()
-            .filter(|a| match self.app_filter {
-                AppFilter::All => !a.hidden,
-                AppFilter::Manual => a.source == AppSourceKind::Manual && !a.hidden,
-                AppFilter::WithProfiles => {
-                    !a.hidden && self.profiles.values().any(|p| p.app_id == a.id)
-                }
-                AppFilter::Hidden => a.hidden,
-            })
-            .cloned()
-            .collect();
-
-        let visible: Vec<AppEntry> = if q.is_empty() {
-            pool
+        let matches_filter = |app: &AppEntry| match self.app_filter {
+            AppFilter::All => !app.hidden,
+            AppFilter::Manual => app.source == AppSourceKind::Manual && !app.hidden,
+            AppFilter::WithProfiles => !app.hidden && profile_counts.contains_key(&app.id),
+            AppFilter::Hidden => app.hidden,
+        };
+        let visible: Vec<usize> = if q.is_empty() {
+            self.apps
+                .iter()
+                .enumerate()
+                .filter(|(_, app)| matches_filter(app))
+                .map(|(index, _)| index)
+                .collect()
         } else {
-            fuzzy_search_apps(&pool, q)
+            let pool: Vec<AppEntry> = self
+                .apps
+                .iter()
+                .filter(|app| matches_filter(app))
+                .cloned()
+                .collect();
+            let matched_ids: std::collections::HashSet<String> = fuzzy_search_apps(&pool, q)
                 .into_iter()
-                .map(|m| m.app.clone())
+                .map(|m| m.app.id.clone())
+                .collect();
+            self.apps
+                .iter()
+                .enumerate()
+                .filter(|(_, app)| matched_ids.contains(&app.id))
+                .map(|(index, _)| index)
                 .collect()
         };
+        let list_indices = visible.clone();
+        let list_profile_counts = profile_counts.clone();
+        let grid_indices = visible.clone();
+        let grid_profile_counts = profile_counts.clone();
 
         div()
             .flex_1()
@@ -94,7 +111,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .border_1()
                                     .border_color(pal.border)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(pal.hover_bg))
+                                    .hover(|s| s.bg(pal.hover_bg).border_color(pal.ink_muted))
+                                    .active(|s| s.bg(pal.subtle_bg).opacity(0.85))
                                     .tooltip(|window, cx| {
                                         pylaios_tooltip(
                                             "重新扫描开始菜单、注册表、Scoop 与自定义目录",
@@ -119,7 +137,11 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                             Err(err) => this.notify_err(err, window, cx),
                                         }
                                     }))
-                                    .child(lucide_icon(LucideIcon::RefreshCw, 13.5, pal.ink_muted))
+                                    .child(if self.scanning {
+                                        lucide_icon_spin(LucideIcon::RefreshCw, 13.5, pal.ink_primary)
+                                    } else {
+                                        lucide_icon(LucideIcon::RefreshCw, 13.5, pal.ink_muted)
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(13.))
@@ -137,6 +159,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .bg(pal.primary_bg)
                                     .shadow_xs()
                                     .cursor_pointer()
+                                    .hover(|s| s.opacity(0.88))
+                                    .active(|s| s.opacity(0.76))
                                     .tooltip(|window, cx| {
                                         pylaios_tooltip("手动登记本地可执行文件或脚本", window, cx)
                                     })
@@ -212,12 +236,23 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                     transparent_black()
                                                 })
                                                 .when(active, |el| el.shadow_xs())
+                                                .hover(|s| {
+                                                    s.bg(if active {
+                                                        pal.surface_bg
+                                                    } else {
+                                                        pal.hover_bg
+                                                    })
+                                                })
+                                                .active(|s| s.opacity(0.8))
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(5.))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.app_filter = f;
-                                                    cx.notify();
+                                                    if this.app_filter != f {
+                                                        this.app_filter = f;
+                                                        this.bump_list_anim();
+                                                        cx.notify();
+                                                    }
                                                 }))
                                                 .child(
                                                     div()
@@ -272,12 +307,23 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                             .when(self.app_view_mode == AppViewMode::List, |el| {
                                                 el.shadow_xs()
                                             })
+                                            .hover(|s| {
+                                                s.bg(if self.app_view_mode == AppViewMode::List {
+                                                    pal.surface_bg
+                                                } else {
+                                                    pal.hover_bg
+                                                })
+                                            })
+                                            .active(|s| s.opacity(0.8))
                                             .tooltip(|window, cx| {
                                                 pylaios_tooltip("列表视图", window, cx)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.app_view_mode = AppViewMode::List;
-                                                cx.notify();
+                                                if this.app_view_mode != AppViewMode::List {
+                                                    this.app_view_mode = AppViewMode::List;
+                                                    this.bump_list_anim();
+                                                    cx.notify();
+                                                }
                                             }))
                                             .child(lucide_icon(
                                                 LucideIcon::List,
@@ -303,12 +349,23 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                             .when(self.app_view_mode == AppViewMode::Grid, |el| {
                                                 el.shadow_xs()
                                             })
+                                            .hover(|s| {
+                                                s.bg(if self.app_view_mode == AppViewMode::Grid {
+                                                    pal.surface_bg
+                                                } else {
+                                                    pal.hover_bg
+                                                })
+                                            })
+                                            .active(|s| s.opacity(0.8))
                                             .tooltip(|window, cx| {
                                                 pylaios_tooltip("网格视图", window, cx)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.app_view_mode = AppViewMode::Grid;
-                                                cx.notify();
+                                                if this.app_view_mode != AppViewMode::Grid {
+                                                    this.app_view_mode = AppViewMode::Grid;
+                                                    this.bump_list_anim();
+                                                    cx.notify();
+                                                }
                                             }))
                                             .child(lucide_icon(
                                                 LucideIcon::LayoutGrid,
@@ -323,8 +380,15 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             ),
                     ),
             )
-            // 应用列表 / 卡片网格区
-            .child(if visible.is_empty() {
+            // 应用列表 / 卡片网格区（筛选或视图切换带平滑淡入上浮动画）
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(if visible.is_empty() {
                 div()
                     .flex_1()
                     .rounded(px(14.))
@@ -339,21 +403,21 @@ impl<A: ConsoleActions> ConsoleView<A> {
                     .into_any_element()
             } else if self.app_view_mode == AppViewMode::List {
                 div()
-                    .id("apps-scroll")
                     .flex_1()
-                    .overflow_y_scrollbar()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(pal.border_subtle)
                     .child(
-                        div()
-                            .border_t_1()
-                            .border_color(pal.border_subtle)
-                            .flex()
-                            .flex_col()
-                            .children(visible.into_iter().enumerate().map(|(i, app)| {
-                                let prof_cnt = self
-                                    .profiles
-                                    .values()
-                                    .filter(|p| p.app_id == app.id)
-                                    .count();
+                        uniform_list(
+                            "apps-scroll",
+                            visible.len(),
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                range.map(|i| {
+                                    let app = &this.apps[list_indices[i]];
+                                    let prof_cnt = list_profile_counts.get(&app.id).copied().unwrap_or(0);
                                 let id_row = app.id.clone();
                                 let id_launch = app.id.clone();
                                 let id_hide = app.id.clone();
@@ -362,6 +426,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
 
                                 div()
                                     .id(("app-row", i))
+                                    .w_full()
+                                    .h(px(64.))
                                     .px(px(10.))
                                     .py(px(11.))
                                     .rounded(px(11.))
@@ -369,6 +435,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .border_color(pal.border_subtle)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(pal.subtle_bg))
+                                    .active(|s| s.bg(pal.hover_bg))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -383,7 +450,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                             .flex()
                                             .items_center()
                                             .gap(px(13.))
-                                            .child(self.render_app_icon_box(
+                                            .child(this.render_app_icon_box(
                                                 &app.id, &app.name, 38.0, pal,
                                             ))
                                             .child(
@@ -576,42 +643,66 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                     .child("编辑"),
                                             ),
                                     )
-                            })),
+                                }).collect::<Vec<_>>()
+                            })
+                        )
+                        .size_full()
+                        .flex_1(),
                     )
                     .into_any_element()
             } else {
                 // 网格视图（对齐 React 原型 rounded-2xl border p-4 卡片）
                 div()
-                    .id("apps-grid-scroll")
                     .flex_1()
-                    .overflow_y_scrollbar()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
                     .child(
-                        div()
-                            .w_full()
-                            .pb(px(16.))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .children(visible.into_iter().enumerate().map(|(i, app)| {
-                                let prof_cnt = self
-                                    .profiles
-                                    .values()
-                                    .filter(|p| p.app_id == app.id)
-                                    .count();
+                        uniform_list(
+                        "apps-grid-scroll",
+                        visible.len().div_ceil(3),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            range.map(|row_idx| {
+                                let mut row = div()
+                                    .w_full()
+                                    .h(px(182.))
+                                    .pb(px(12.))
+                                    .flex()
+                                    .gap(px(12.));
+                                for column in 0..3 {
+                                    let i = row_idx * 3 + column;
+                                    let Some(app_idx) = grid_indices.get(i) else {
+                                        row = row.child(div().flex_1().min_w_0());
+                                        continue;
+                                    };
+                                    let app = &this.apps[*app_idx];
+                                    let prof_cnt = grid_profile_counts
+                                        .get(&app.id)
+                                        .copied()
+                                        .unwrap_or(0);
                                 let id_card = app.id.clone();
                                 let id_launch = app.id.clone();
                                 let id_edit = app.id.clone();
 
-                                div()
-                                    .id(("app-card", i))
-                                    .w(px(248.))
+                                    row = row.child(
+                                        div()
+                                            .id(("app-card", i))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
                                     .p(px(14.))
                                     .rounded(px(14.))
                                     .bg(pal.surface_bg)
                                     .border_1()
                                     .border_color(pal.border)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(pal.hover_bg))
+                                    .hover(|s| {
+                                        s.bg(pal.subtle_bg)
+                                            .border_color(pal.ink_muted)
+                                            .shadow_sm()
+                                    })
+                                    .active(|s| s.bg(pal.hover_bg))
                                     .flex()
                                     .flex_col()
                                     .gap(px(12.))
@@ -631,7 +722,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(10.))
-                                                    .child(self.render_app_icon_box(
+                                                    .child(this.render_app_icon_box(
                                                         &app.id, &app.name, 40.0, pal,
                                                     ))
                                                     .child(
@@ -737,11 +828,25 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                         pal.ink_muted,
                                                     )),
                                             ),
-                                    )
-                            })),
+                                    ));
+                                }
+                                row
+                            }).collect::<Vec<_>>()
+                        })
                     )
+                    .size_full()
+                    .flex_1(),
+                )
                     .into_any_element()
             })
+                    .with_animation(
+                        ("apps-list-enter", self.list_anim_seq & 1),
+                        Animation::new(Duration::from_millis(180))
+                            .with_easing(ease_out_cubic)
+                            .with_max_fps(60.0),
+                        |el, t| el.opacity(t),
+                    ),
+            )
             .into_any_element()
     }
 }

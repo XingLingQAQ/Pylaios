@@ -10,11 +10,36 @@ impl<A: ConsoleActions> ConsoleView<A> {
         let hist_cnt = self.history.len();
 
         let nav_items = [
-            (ConsoleTab::Apps, "应用库", LucideIcon::AppWindow, Some(enabled_apps_cnt)),
-            (ConsoleTab::Rules, "路由规则", LucideIcon::GitBranch, Some(active_rules_cnt)),
-            (ConsoleTab::History, "打开记录", LucideIcon::Clock, Some(hist_cnt)),
-            (ConsoleTab::Settings, "集成与设置", LucideIcon::Settings, None),
+            (
+                ConsoleTab::Apps,
+                "应用库",
+                LucideIcon::AppWindow,
+                Some(enabled_apps_cnt),
+            ),
+            (
+                ConsoleTab::Rules,
+                "路由规则",
+                LucideIcon::GitBranch,
+                Some(active_rules_cnt),
+            ),
+            (
+                ConsoleTab::History,
+                "打开记录",
+                LucideIcon::Clock,
+                Some(hist_cnt),
+            ),
+            (
+                ConsoleTab::Settings,
+                "集成与设置",
+                LucideIcon::Settings,
+                None,
+            ),
         ];
+        let active_nav_idx = nav_items
+            .iter()
+            .position(|(tab, _, _, _)| *tab == self.active_tab)
+            .unwrap_or(0);
+        let target_indicator_y = active_nav_idx as f32 * 42.0;
 
         div()
             .w(px(232.))
@@ -73,47 +98,74 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     ),
                             ),
                     )
-                    // 4 个核心导航项（纯白悬浮卡片选中态 + Lucide 图标）
+                    // 4 个核心导航项（弹簧物理滑动选中背景卡片 + 左侧指示条）
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_col()
                             .gap(px(4.))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(38.))
+                                    .rounded(px(10.))
+                                    .bg(pal.surface_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .shadow_xs()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(0.))
+                                            .top(px(9.))
+                                            .bottom(px(9.))
+                                            .w(px(3.))
+                                            .rounded_full()
+                                            .bg(pal.primary_bg),
+                                    )
+                                    .with_spring(
+                                        "sidebar-active-spring",
+                                        SpringAnimation::new(SpringConfig::new(260.0, 22.0, 1.0))
+                                            .to(target_indicator_y),
+                                        |el, y| el.top(px(y)),
+                                    ),
+                            )
                             .children(nav_items.into_iter().enumerate().map(
                                 |(i, (tab, label, icon, cnt))| {
                                     let active = self.active_tab == tab;
                                     div()
                                         .id(("nav-tab", i))
+                                        .relative()
                                         .w_full()
+                                        .h(px(38.))
                                         .px(px(12.))
-                                        .py(px(8.))
                                         .rounded(px(10.))
                                         .cursor_pointer()
-                                        .bg(if active {
-                                            pal.surface_bg
-                                        } else {
-                                            transparent_black()
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            pal.border
-                                        } else {
-                                            transparent_black()
-                                        })
-                                        .when(active, |el| el.shadow_xs())
                                         .hover(|s| {
                                             s.bg(if active {
-                                                pal.surface_bg
+                                                transparent_black()
                                             } else {
                                                 pal.hover_bg
                                             })
                                         })
+                                        .active(|s| s.opacity(0.8))
                                         .flex()
                                         .items_center()
                                         .justify_between()
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            let changed = this.active_tab != tab;
+                                            let had_sub = this.has_active_subpage();
                                             this.active_tab = tab;
-                                            this.close_active_drawer(cx);
+                                            if had_sub {
+                                                this.close_active_drawer(cx);
+                                            }
+                                            if changed {
+                                                this.trigger_page_anim();
+                                                cx.notify();
+                                            }
                                         }))
                                         .child(
                                             div()
@@ -184,36 +236,43 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .rounded(px(8.))
                             .cursor_pointer()
                             .hover(|s| s.bg(pal.hover_bg))
+                            .active(|s| s.bg(pal.subtle_bg).opacity(0.85))
                             .tooltip(|window, cx| {
-                                pylaios_tooltip("前往设置查看并管理系统打开方式接管状态", window, cx)
+                                pylaios_tooltip(
+                                    "前往设置查看并管理系统打开方式接管状态",
+                                    window,
+                                    cx,
+                                )
                             })
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                let changed = this.active_tab != ConsoleTab::Settings;
+                                let had_sub = this.has_active_subpage();
                                 this.active_tab = ConsoleTab::Settings;
-                                this.close_active_drawer(cx);
+                                if had_sub {
+                                    this.close_active_drawer(cx);
+                                }
+                                if changed {
+                                    this.trigger_page_anim();
+                                    cx.notify();
+                                }
                             }))
-                            .child(
-                                div()
-                                    .size(px(8.))
-                                    .rounded(px(99.))
-                                    .bg(if self.com_openwith_installed {
-                                        pal.success_dot
-                                    } else {
-                                        rgb(0xF59E0B).into()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(pal.ink_muted)
-                                    .child(if self.com_openwith_installed {
-                                        "打开方式已接管"
-                                    } else {
-                                        "尚未接管系统"
-                                    }),
-                            ),
+                            .child(div().size(px(8.)).rounded(px(99.)).bg(
+                                if self.com_openwith_installed {
+                                    pal.success_dot
+                                } else {
+                                    rgb(0xF59E0B).into()
+                                },
+                            ))
+                            .child(div().text_size(px(12.)).text_color(pal.ink_muted).child(
+                                if self.com_openwith_installed {
+                                    "打开方式已接管"
+                                } else {
+                                    "尚未接管系统"
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -227,7 +286,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .border_color(pal.border)
                             .shadow_xs()
                             .cursor_pointer()
-                            .hover(|s| s.bg(pal.hover_bg))
+                            .hover(|s| s.bg(pal.hover_bg).border_color(pal.ink_muted))
+                            .active(|s| s.bg(pal.subtle_bg).opacity(0.85))
                             .tooltip({
                                 let hotkey = self.hotkey.clone();
                                 move |window, cx| {

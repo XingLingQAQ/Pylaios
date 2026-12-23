@@ -3,33 +3,105 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Theme, ThemeMode as GpuiThemeMode};
 use gpui_kit::{
     AnyElement, AnyView, App, Hsla, InteractiveElement as _, IntoElement as _, RenderImage,
-    SharedString, Styled as _, Window, px, rgb, rgba, svg,
+    SharedString, Styled as _, TimedTransformation, Transformation, Window, px, rgb, rgba, svg,
 };
 use image::{Frame, ImageFormat, RgbaImage};
 use pylaios_core::ThemeMode;
 use pylaios_discovery::{CachedIcon, MAX_ICON_DIMENSION};
 use smallvec::smallvec;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+// Only icons referenced by the UI plus the component's small default bundle are embedded.
+gpui_kit::assets::icon_assets!(
+    PylaiosLucideAssets,
+    [
+        AppWindow,
+        ArrowLeft,
+        Check,
+        CircleX,
+        Clock,
+        Compass,
+        Copy,
+        FileArchive,
+        FileCode,
+        FileText,
+        Film,
+        FolderOpen,
+        GitBranch,
+        LayoutGrid,
+        List,
+        Minus,
+        Monitor,
+        Moon,
+        Pencil,
+        Play,
+        Plus,
+        RefreshCw,
+        Search,
+        Settings,
+        Shield,
+        Sparkles,
+        Square,
+        Sun,
+        Wand,
+        X,
+    ]
+);
+
+#[derive(Clone, Copy, Default)]
+pub struct PylaiosAssets;
+
+impl gpui_kit::AssetSource for PylaiosAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(asset) = PylaiosLucideAssets.load(path)? {
+            return Ok(Some(asset));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(PylaiosLucideAssets.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
 
 /// 编译期嵌入的 64×64 Pylaios 品牌图标。
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../assets/pylaios-icon-64.png");
 
 /// 将 RGBA8 字节流转换为 GPUI 所需的 BGRA8 `RenderImage`。
-pub fn rgba_to_render_image(rgba_bytes: &[u8], width: u32, height: u32) -> Option<Arc<RenderImage>> {
+pub fn rgba_to_render_image(
+    rgba_bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<Arc<RenderImage>> {
+    rgba_vec_to_render_image(rgba_bytes.to_vec(), width, height)
+}
+
+fn rgba_vec_to_render_image(
+    mut rgba_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Option<Arc<RenderImage>> {
     if width == 0
         || height == 0
         || width > MAX_ICON_DIMENSION
         || height > MAX_ICON_DIMENSION
-        || rgba_bytes.len() != (width as usize).saturating_mul(height as usize).saturating_mul(4)
+        || rgba_bytes.len()
+            != (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4)
     {
         return None;
     }
-    let mut bgra = rgba_bytes.to_vec();
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
+    for pixel in rgba_bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
     }
-    let img = RgbaImage::from_raw(width, height, bgra)?;
+    let img = RgbaImage::from_raw(width, height, rgba_bytes)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
 
@@ -50,6 +122,19 @@ pub fn cached_icons_to_images(
     for (app_id, icon) in icons {
         if let Some(img) = rgba_to_render_image(&icon.rgba, icon.width, icon.height) {
             out.insert(app_id.clone(), img);
+        }
+    }
+    out
+}
+
+/// 消费 RGBA 缓存，原地转换成 RenderImage，避免同时保留两份完整像素图。
+pub fn cached_icons_into_images(
+    icons: HashMap<String, CachedIcon>,
+) -> HashMap<String, Arc<RenderImage>> {
+    let mut out = HashMap::with_capacity(icons.len());
+    for (app_id, icon) in icons {
+        if let Some(img) = rgba_vec_to_render_image(icon.rgba, icon.width, icon.height) {
+            out.insert(app_id, img);
         }
     }
     out
@@ -190,12 +275,40 @@ pub fn apply_pylaios_theme(mode: ThemeMode, cx: &mut App) {
     }
 }
 
+/// 平滑的 Cubic-Out 缓动曲线（比 Quint 更舒展，桌面端转场清晰顺滑）。
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// 轻微回弹的 Back-Out 缓动曲线（适合 Toast、徽章与卡片弹出）。
+pub fn ease_out_back(t: f32) -> f32 {
+    let c1 = 1.35_f32;
+    let c3 = c1 + 1.0;
+    let x = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + c3 * x * x * x + c1 * x * x
+}
+
 /// 渲染统一尺寸与颜色的 Lucide 矢量图标。
 pub fn lucide_icon(name: LucideIcon, size_px: f32, color: Hsla) -> AnyElement {
     svg()
         .path(name.path())
         .size(px(size_px))
         .text_color(color)
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+/// 渲染持续旋转的 Lucide 矢量图标（GPU 变换，无布局抖动，用于扫描/加载中状态）。
+pub fn lucide_icon_spin(name: LucideIcon, size_px: f32, color: Hsla) -> AnyElement {
+    svg()
+        .path(name.path())
+        .size(px(size_px))
+        .text_color(color)
+        .with_timed_transformation(TimedTransformation::rotation(
+            std::time::Duration::from_millis(850),
+            Transformation::default(),
+        ))
         .flex_shrink_0()
         .into_any_element()
 }
