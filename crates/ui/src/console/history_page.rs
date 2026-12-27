@@ -64,7 +64,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                 div()
                                     .text_xs()
                                     .text_color(pal.ink_muted)
-                                    .child("按扩展名与目录指纹匿名记录；可一键启动对应应用，或转为自动路由规则"),
+                                    .child("记录最近打开的应用；可一键再次启动，或直接转为自动路由规则"),
                             ),
                     )
                     .child(

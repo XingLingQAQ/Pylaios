@@ -193,7 +193,7 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
             kind_badge: kind.extension().to_ascii_uppercase(),
             meta_line: format!("{size_label} · MIME: {}", kind.mime_type()),
             preview_text: format!(
-                "已通过 Magic Bytes 识别为 {}（{}）\n路径: {}",
+                "识别为 {}（{}）\n路径: {}",
                 kind.mime_type(),
                 size_label,
                 path.display()
@@ -245,7 +245,7 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
 
     FilePeekInfo {
         kind_badge: ext,
-        meta_line: format!("{size_label} · {encoding_label}（前 {} 字节内）", buf.len()),
+        meta_line: format!("{size_label} · {encoding_label}"),
         preview_text: if preview_lines.is_empty() {
             "（空文件）".to_string()
         } else {

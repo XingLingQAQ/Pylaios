@@ -1,5 +1,5 @@
 use super::*;
-use crate::theme::lucide_icon;
+use crate::theme::{lucide_icon, lucide_icon_spin};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Disableable as _;
 
@@ -33,7 +33,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                         div()
                             .text_size(px(13.))
                             .text_color(pal.ink_muted)
-                            .child("管理系统接管、选择器行为、全局快捷键与本地扫描来源，所有配置均无损写入 TOML"),
+                            .child("管理系统接管、选择器行为、全局快捷键与本地应用扫描来源"),
                     ),
             )
             .child(
@@ -51,9 +51,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .flex_col()
                             .gap(px(20.))
                             .child(self.render_settings_integration_card(pal, cx))
-                            .child(self.render_settings_update_card(pal, cx))
                             .child(self.render_settings_picker_card(pal, cx))
-                            .child(self.render_settings_discovery_card(pal, cx)),
+                            .child(self.render_settings_discovery_card(pal, cx))
+                            .child(self.render_settings_update_card(pal, cx)),
                     ),
             )
             .into_any_element()
@@ -90,7 +90,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                 div()
                                     .text_xs()
                                     .text_color(pal.ink_muted)
-                                    .child("仅写入当前用户注册表（HKCU），关闭即可随时无痕还原"),
+                                    .child("仅对当前账户生效，关闭即可随时恢复系统默认"),
                             ),
                     )
                     .child(
@@ -1342,43 +1342,148 @@ impl<A: ConsoleActions> ConsoleView<A> {
             Some(snippet)
         });
 
+        let (status_badge_bg, status_badge_border, status_badge_fg, status_badge_text) =
+            if applying {
+                (
+                    pal.subtle_bg,
+                    pal.border,
+                    pal.ink_primary,
+                    "正在更新…".to_string(),
+                )
+            } else if checking {
+                (
+                    pal.subtle_bg,
+                    pal.border_subtle,
+                    pal.ink_secondary,
+                    "检查中…".to_string(),
+                )
+            } else if let Some(info) = &self.update_info {
+                if info.has_update {
+                    (
+                        pal.primary_bg,
+                        pal.primary_bg,
+                        pal.primary_fg,
+                        format!("新版本 v{}", info.latest_version),
+                    )
+                } else {
+                    (
+                        pal.subtle_bg,
+                        pal.border_subtle,
+                        pal.ink_secondary,
+                        "已是最新".to_string(),
+                    )
+                }
+            } else if self
+                .update_status_msg
+                .as_ref()
+                .is_some_and(|(ok, _)| !ok)
+            {
+                (
+                    pal.error_bg,
+                    pal.border_subtle,
+                    pal.error_text,
+                    "检查失败".to_string(),
+                )
+            } else {
+                (
+                    pal.subtle_bg,
+                    pal.border_subtle,
+                    pal.ink_muted,
+                    "未检查".to_string(),
+                )
+            };
+
+        let header_icon = if checking || applying {
+            lucide_icon_spin(LucideIcon::RefreshCw, 16.0, pal.ink_primary)
+        } else if has_update {
+            lucide_icon(LucideIcon::Sparkles, 16.0, pal.primary_fg)
+        } else {
+            lucide_icon(LucideIcon::RefreshCw, 16.0, pal.ink_secondary)
+        };
+
         div()
-            .p(px(16.))
+            .p(px(18.))
             .rounded(px(12.))
             .bg(pal.surface_bg)
             .border_1()
-            .border_color(pal.border)
+            .border_color(if has_update {
+                pal.ink_muted
+            } else {
+                pal.border
+            })
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(14.))
+            // 顶部版本与状态栏
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(12.))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.ink_primary)
-                                    .child("更新中心"),
+                                    .size(px(36.))
+                                    .rounded(px(10.))
+                                    .bg(if has_update {
+                                        pal.primary_bg
+                                    } else {
+                                        pal.subtle_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if has_update {
+                                        pal.primary_bg
+                                    } else {
+                                        pal.border_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(header_icon),
                             )
                             .child(
                                 div()
-                                    .px(px(7.))
-                                    .py(px(1.5))
-                                    .rounded(px(6.))
-                                    .bg(pal.subtle_bg)
-                                    .border_1()
-                                    .border_color(pal.border_subtle)
-                                    .text_xs()
-                                    .text_color(pal.ink_secondary)
-                                    .child(format!("v{}", self.current_version)),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.ink_primary)
+                                                    .child("软件更新"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(6.))
+                                                    .bg(status_badge_bg)
+                                                    .border_1()
+                                                    .border_color(status_badge_border)
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(status_badge_fg)
+                                                    .child(status_badge_text),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.ink_muted)
+                                            .child(format!("当前版本 v{}", self.current_version)),
+                                    ),
                             ),
                     )
                     .child(
@@ -1388,7 +1493,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .gap(px(8.))
                             .child(
                                 Button::new("btn-check-updates")
-                                    .xsmall()
+                                    .small()
                                     .disabled(checking || applying)
                                     .label(if checking {
                                         "正在检查…"
@@ -1411,13 +1516,13 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                 |el, info| {
                                     el.child(
                                         Button::new("btn-apply-update")
-                                            .xsmall()
+                                            .small()
                                             .primary()
                                             .disabled(applying || checking)
                                             .label(if applying {
-                                                "正在校验并更新…".to_string()
+                                                "正在更新…".to_string()
                                             } else {
-                                                format!("更新到 v{}", info.latest_version)
+                                                format!("立即更新 v{}", info.latest_version)
                                             })
                                             .on_click(cx.listener(move |this, _, _window, cx| {
                                                 if this.update_applying {
@@ -1427,7 +1532,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                 this.update_status_msg = Some((
                                                     true,
                                                     format!(
-                                                        "正在下载 v{} 并校验 SHA-256…",
+                                                        "正在下载 v{} 并校验安装包完整性…",
                                                         info.latest_version
                                                     ),
                                                 ));
@@ -1440,6 +1545,77 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             ),
                     ),
             )
+            // 状态提示条
+            .when_some(self.update_status_msg.clone(), |el, (ok, msg)| {
+                el.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(if ok { pal.subtle_bg } else { pal.error_bg })
+                        .border_1()
+                        .border_color(pal.border_subtle)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(lucide_icon(
+                            if ok {
+                                LucideIcon::Check
+                            } else {
+                                LucideIcon::CircleX
+                            },
+                            13.0,
+                            if ok {
+                                pal.ink_secondary
+                            } else {
+                                pal.error_text
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(if ok {
+                                    pal.ink_secondary
+                                } else {
+                                    pal.error_text
+                                })
+                                .child(msg),
+                        ),
+                )
+            })
+            // 新版本更新日志预览
+            .when_some(notes_preview, |el, notes| {
+                el.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(9.))
+                        .bg(pal.subtle_bg)
+                        .border_1()
+                        .border_color(pal.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.ink_primary)
+                                .child("更新内容"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.ink_secondary)
+                                .child(notes),
+                        ),
+                )
+            })
+            // 分隔线
+            .child(div().h(px(1.)).w_full().bg(pal.border_subtle))
+            // 开关 1：自动检查更新
             .child(
                 div()
                     .flex()
@@ -1456,13 +1632,13 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.ink_primary)
-                                    .child("启动时自动检查更新"),
+                                    .child("自动检查更新"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(pal.ink_muted)
-                                    .child("从 GitHub Releases 拉取版本信息，自动更新前强制校验 SHA256SUMS.txt"),
+                                    .child("启动时在后台检查新版本，发现更新时弹窗提醒"),
                             ),
                     )
                     .child(
@@ -1474,9 +1650,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                         this.auto_check_updates = *checked;
                                         this.notify_ok(
                                             if *checked {
-                                                "已开启启动时自动检查更新"
+                                                "已开启自动检查更新"
                                             } else {
-                                                "已关闭启动时自动检查更新"
+                                                "已关闭自动检查更新"
                                             },
                                             window,
                                             cx,
@@ -1488,34 +1664,277 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             })),
                     ),
             )
-            .when_some(self.update_status_msg.clone(), |el, (ok, msg)| {
-                el.child(
-                    div()
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(px(8.))
-                        .bg(if ok { pal.subtle_bg } else { pal.error_bg })
-                        .border_1()
-                        .border_color(pal.border_subtle)
-                        .text_xs()
-                        .text_color(if ok { pal.ink_secondary } else { pal.error_text })
-                        .child(msg),
-                )
-            })
-            .when_some(notes_preview, |el, notes| {
-                el.child(
-                    div()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(pal.subtle_bg)
-                        .border_1()
-                        .border_color(pal.border_subtle)
-                        .text_xs()
-                        .text_color(pal.ink_secondary)
-                        .child(notes),
-                )
-            })
+            // 开关 2：自动更新（默认关闭）
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.ink_primary)
+                                    .child("自动更新"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_muted)
+                                    .child("发现新版本后自动下载、校验完整性并安装更新"),
+                            ),
+                    )
+                    .child(
+                        Switch::new("sw-auto-update")
+                            .checked(self.auto_update)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                match this.actions.toggle_auto_update(*checked) {
+                                    Ok(()) => {
+                                        this.auto_update = *checked;
+                                        this.notify_ok(
+                                            if *checked {
+                                                "已开启自动更新"
+                                            } else {
+                                                "已关闭自动更新"
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }
+                                    Err(err) => this.notify_err(err, window, cx),
+                                }
+                            })),
+                    ),
+            )
             .into_any_element()
+    }
+
+    /// 发现新版本时的居中弹窗提示（自动更新关闭时展示）。
+    pub(super) fn render_update_prompt_modal(
+        &self,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.update_prompt_open {
+            return None;
+        }
+        let info = self.update_info.as_ref().filter(|i| i.has_update)?.clone();
+        let applying = self.update_applying;
+        let notes_text = {
+            let trimmed = info.notes.trim();
+            if trimmed.is_empty() {
+                "包含最新功能改进与问题修复，建议升级到最新版本。".to_string()
+            } else {
+                trimmed.lines().take(8).collect::<Vec<_>>().join("\n")
+            }
+        };
+
+        Some(
+            div()
+                .id("update-prompt-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000058))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    if !this.update_applying {
+                        this.update_prompt_open = false;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .id("update-prompt-card")
+                        .w(px(440.))
+                        .p(px(22.))
+                        .rounded(px(14.))
+                        .bg(pal.surface_bg)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(12.))
+                                        .child(
+                                            div()
+                                                .size(px(38.))
+                                                .rounded(px(10.))
+                                                .bg(pal.primary_bg)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(if applying {
+                                                    lucide_icon_spin(
+                                                        LucideIcon::RefreshCw,
+                                                        17.0,
+                                                        pal.primary_fg,
+                                                    )
+                                                } else {
+                                                    lucide_icon(
+                                                        LucideIcon::Sparkles,
+                                                        17.0,
+                                                        pal.primary_fg,
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.))
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.ink_primary)
+                                                        .child("发现新版本"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(pal.ink_muted)
+                                                        .child(format!(
+                                                            "v{}  →  v{}",
+                                                            info.current_version,
+                                                            info.latest_version
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .when(!applying, |el| {
+                                    el.child(
+                                        div()
+                                            .id("update-prompt-close")
+                                            .size(px(28.))
+                                            .rounded(px(7.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(pal.hover_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_prompt_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(
+                                                LucideIcon::X,
+                                                14.0,
+                                                pal.ink_secondary,
+                                            )),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .p(px(12.))
+                                .rounded(px(10.))
+                                .bg(pal.subtle_bg)
+                                .border_1()
+                                .border_color(pal.border_subtle)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.ink_primary)
+                                        .child("更新内容"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(pal.ink_secondary)
+                                        .child(notes_text),
+                                ),
+                        )
+                        .when_some(self.update_status_msg.clone(), |el, (ok, msg)| {
+                            el.child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(8.))
+                                    .bg(if ok { pal.subtle_bg } else { pal.error_bg })
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .text_xs()
+                                    .text_color(if ok {
+                                        pal.ink_secondary
+                                    } else {
+                                        pal.error_text
+                                    })
+                                    .child(msg),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("btn-modal-update-later")
+                                        .small()
+                                        .disabled(applying)
+                                        .label("稍后提醒")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_prompt_open = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-modal-update-now")
+                                        .small()
+                                        .primary()
+                                        .disabled(applying)
+                                        .label(if applying {
+                                            "正在下载并更新…".to_string()
+                                        } else {
+                                            format!("立即更新到 v{}", info.latest_version)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.update_applying {
+                                                return;
+                                            }
+                                            this.update_applying = true;
+                                            this.update_status_msg = Some((
+                                                true,
+                                                format!(
+                                                    "正在下载 v{} 并校验安装包完整性…",
+                                                    info.latest_version
+                                                ),
+                                            ));
+                                            let rx = this.actions.apply_update(info.clone());
+                                            Self::spawn_bg_receiver(rx, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }

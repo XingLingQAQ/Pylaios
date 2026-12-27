@@ -312,6 +312,8 @@ pub struct GeneralConfig {
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
     pub incognito: bool,
     #[serde(default = "default_history_days")]
     pub history_days: u32,
@@ -329,6 +331,7 @@ impl Default for GeneralConfig {
             enable_quick_preview: true,
             autostart: true,
             auto_check_updates: true,
+            auto_update: false,
             incognito: false,
             history_days: default_history_days(),
         }

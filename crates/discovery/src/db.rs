@@ -56,6 +56,66 @@ fn decode_cached_icon_row(
     })
 }
 
+/// 解析单个应用的图标缓存主键 `(source_key, icon_index, mtime)`。
+/// 返回 `Ok(None)` 表示图标源文件不存在；`Err(..)` 为用于批量加载告警的降级原因。
+fn resolve_icon_cache_key(app: &AppEntry) -> Result<Option<(String, i32, i64)>, String> {
+    use std::io::ErrorKind;
+    use std::time::UNIX_EPOCH;
+
+    let (mut src_path, mut icon_index) =
+        crate::icon::resolve_icon_source(&app.exec_path, app.icon_location.as_deref());
+    let meta = match std::fs::metadata(&src_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound && src_path != app.exec_path => {
+            src_path = app.exec_path.clone();
+            icon_index = 0;
+            match std::fs::metadata(&src_path) {
+                Ok(m) => m,
+                Err(err2) if err2.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(err2) => {
+                    return Err(format!(
+                        "读取应用「{}」图标源元数据失败 ({}): {err2}",
+                        app.name,
+                        src_path.display()
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "读取应用「{}」图标源元数据失败 ({}): {err}",
+                app.name,
+                src_path.display()
+            ));
+        }
+    };
+    let modified = meta.modified().map_err(|err| {
+        format!(
+            "读取应用「{}」图标源修改时间失败 ({}): {err}",
+            app.name,
+            src_path.display()
+        )
+    })?;
+    let mtime = match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).map_err(|_| {
+            format!(
+                "应用「{}」图标源修改时间超出范围 ({})",
+                app.name,
+                src_path.display()
+            )
+        })?,
+        Err(err) => {
+            return Err(format!(
+                "应用「{}」图标源修改时间早于 UNIX 纪元 ({}): {err}",
+                app.name,
+                src_path.display()
+            ));
+        }
+    };
+    Ok(Some((encode_path_lossless(&src_path), icon_index, mtime)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedDirConfig {
     pub dir_path: PathBuf,
@@ -606,15 +666,44 @@ impl StateStore {
         Ok(())
     }
 
+    /// 仅读取已命中的 RGBA 图标缓存（不执行 GDI/Shell 提取、不写数据库）。
+    /// 供选择器冷启动首帧在 GPUI 初始化期间并行预取；缺失或损坏条目留给后台加载线程增量补齐。
+    pub fn load_cached_icons(
+        &self,
+        apps: &[AppEntry],
+    ) -> Result<std::collections::HashMap<String, CachedIcon>, StoreError> {
+        let mut select_stmt = self.conn.prepare(
+            "SELECT width, height, rgba FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2 AND mtime = ?3",
+        )?;
+        let mut icons = std::collections::HashMap::new();
+        for app in apps {
+            let Ok(Some((source_key, icon_index, mtime))) = resolve_icon_cache_key(app) else {
+                continue;
+            };
+            let cached_row = select_stmt
+                .query_row(params![&source_key, icon_index, mtime], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((width_i, height_i, rgba)) = cached_row
+                && let Ok(cached) = decode_cached_icon_row(width_i, height_i, rgba)
+            {
+                icons.insert(app.id.clone(), cached);
+            }
+        }
+        Ok(icons)
+    }
+
     /// 批量加载或提取应用图标（SQLite 底层错误向上传播；单应用权限/mtime/损坏缓存/GDI 异常记录结构化告警并优雅降级）。
     /// 复用同一条预编译 SELECT，并把本轮所有新增/清理合并到单个事务提交，避免每个图标一次 fsync。
     pub fn load_or_extract_icons(
         &mut self,
         apps: &[AppEntry],
     ) -> Result<IconLoadOutcome, StoreError> {
-        use std::io::ErrorKind;
-        use std::time::UNIX_EPOCH;
-
         let mut outcome = IconLoadOutcome::default();
         let mut pending_writes: Vec<(String, i32, i64, CachedIcon)> = Vec::new();
         let mut damaged_rows: Vec<(String, i32)> = Vec::new();
@@ -624,69 +713,14 @@ impl StateStore {
                 "SELECT width, height, rgba FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2 AND mtime = ?3",
             )?;
             for app in apps {
-                let (mut src_path, mut icon_index) =
-                    crate::icon::resolve_icon_source(&app.exec_path, app.icon_location.as_deref());
-                let meta = match std::fs::metadata(&src_path) {
-                    Ok(m) => m,
-                    Err(err) if err.kind() == ErrorKind::NotFound && src_path != app.exec_path => {
-                        src_path = app.exec_path.clone();
-                        icon_index = 0;
-                        match std::fs::metadata(&src_path) {
-                            Ok(m) => m,
-                            Err(err2) if err2.kind() == ErrorKind::NotFound => continue,
-                            Err(err2) => {
-                                outcome.warnings.push(format!(
-                                    "读取应用「{}」图标源元数据失败 ({}): {err2}",
-                                    app.name,
-                                    src_path.display()
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        outcome.warnings.push(format!(
-                            "读取应用「{}」图标源元数据失败 ({}): {err}",
-                            app.name,
-                            src_path.display()
-                        ));
+                let (source_key, icon_index, mtime) = match resolve_icon_cache_key(app) {
+                    Ok(Some(key)) => key,
+                    Ok(None) => continue,
+                    Err(warning) => {
+                        outcome.warnings.push(warning);
                         continue;
                     }
                 };
-                let modified = match meta.modified() {
-                    Ok(t) => t,
-                    Err(err) => {
-                        outcome.warnings.push(format!(
-                            "读取应用「{}」图标源修改时间失败 ({}): {err}",
-                            app.name,
-                            src_path.display()
-                        ));
-                        continue;
-                    }
-                };
-                let mtime = match modified.duration_since(UNIX_EPOCH) {
-                    Ok(d) => match i64::try_from(d.as_secs()) {
-                        Ok(secs) => secs,
-                        Err(_) => {
-                            outcome.warnings.push(format!(
-                                "应用「{}」图标源修改时间超出范围 ({})",
-                                app.name,
-                                src_path.display()
-                            ));
-                            continue;
-                        }
-                    },
-                    Err(err) => {
-                        outcome.warnings.push(format!(
-                            "应用「{}」图标源修改时间早于 UNIX 纪元 ({}): {err}",
-                            app.name,
-                            src_path.display()
-                        ));
-                        continue;
-                    }
-                };
-                let source_key = encode_path_lossless(&src_path);
 
                 let cached_row = select_stmt
                     .query_row(params![&source_key, icon_index, mtime], |row| {
@@ -1753,6 +1787,15 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM icon_cache", [], |row| row.get(0))
             .unwrap();
         assert_eq!(cache_rows, 1);
+
+        // 只读预取应直接命中缓存且不新增数据库行（供冷启动首帧使用）。
+        let prefetched = store.load_cached_icons(std::slice::from_ref(&app)).unwrap();
+        assert_eq!(prefetched.get(&app.id), Some(icon));
+        let cache_rows_after_prefetch: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM icon_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_rows_after_prefetch, 1);
 
         // 第二次调用应直接命中刚批量写入的缓存行，不重复插入。
         let second = store

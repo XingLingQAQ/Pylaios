@@ -188,7 +188,7 @@ pub fn download_and_apply_update(
     }
     let checksums_url = info.checksums_url.as_deref().ok_or_else(|| BridgeError::Win32 {
         op: "verify_checksum",
-        detail: "目标 Release 缺少 SHA256SUMS.txt，为安全起见已拒绝自动更新".to_string(),
+        detail: "版本校验信息缺失，为安全起见已取消自动更新".to_string(),
     })?;
 
     // 1. 拉取 SHA256SUMS.txt 并提取预期哈希
@@ -226,7 +226,7 @@ pub fn download_and_apply_update(
         spawn_silent_setup(&download_path)?;
         Ok(UpdateApplyResult {
             message: format!(
-                "SHA-256 校验通过，正在后台静默升级至 v{} 并重启守护进程…",
+                "校验通过，正在升级至 v{} 并重启服务…",
                 info.latest_version
             ),
             should_exit_app: true,
@@ -235,7 +235,7 @@ pub fn download_and_apply_update(
         schedule_portable_replace(&download_path, current_exe)?;
         Ok(UpdateApplyResult {
             message: format!(
-                "SHA-256 校验通过，正在替换便携版至 v{} 并自动重启…",
+                "校验通过，正在更新至 v{} 并自动重启…",
                 info.latest_version
             ),
             should_exit_app: true,

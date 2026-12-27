@@ -6,12 +6,12 @@ pub mod theme;
 
 pub use console::{
     ConsoleActions, ConsoleBgEvent, ConsoleInit, EditAppInput, NewAppInput, UpdateAppOutcome,
-    UpdateCheckUiInfo, run_console_window,
+    UpdateCheckUiInfo, run_console_window, run_console_window_deferred,
 };
 pub use peek::{FilePeekInfo, build_file_peek, format_human_size};
 pub use picker::{
     PickerActions, PickerBgEvent, PickerHostCommand, PickerInit, run_picker_host_window,
-    run_picker_window,
+    run_picker_window, run_picker_window_deferred,
 };
 pub use setup::{
     SetupActions, SetupInit, SetupMode, SetupOptions, SetupProgressEvent, run_setup_window,

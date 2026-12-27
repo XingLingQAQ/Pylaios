@@ -143,6 +143,7 @@ pub struct ConsoleInit {
     pub quick_preview: bool,
     pub autostart: bool,
     pub auto_check_updates: bool,
+    pub auto_update: bool,
     pub current_version: String,
     pub incognito: bool,
     pub history_keep_days: u32,
@@ -266,6 +267,7 @@ pub trait ConsoleActions: 'static {
     fn toggle_quick_preview(&mut self, enabled: bool) -> Result<(), String>;
     fn toggle_autostart(&mut self, enabled: bool) -> Result<bool, (bool, String)>;
     fn toggle_auto_check_updates(&mut self, enabled: bool) -> Result<(), String>;
+    fn toggle_auto_update(&mut self, enabled: bool) -> Result<(), String>;
     fn toggle_incognito(&mut self, enabled: bool) -> Result<(), String>;
     fn update_discovery(&mut self, discovery: DiscoveryConfig) -> Result<(), String>;
 
@@ -382,8 +384,10 @@ struct ConsoleView<A: ConsoleActions> {
     // 检查更新与自动更新状态
     current_version: String,
     auto_check_updates: bool,
+    auto_update: bool,
     update_checking: bool,
     update_applying: bool,
+    update_prompt_open: bool,
     update_info: Option<UpdateCheckUiInfo>,
     update_status_msg: Option<(bool, String)>,
 
@@ -575,8 +579,10 @@ impl<A: ConsoleActions> ConsoleView<A> {
             scanning: false,
             current_version: init.current_version,
             auto_check_updates: init.auto_check_updates,
+            auto_update: init.auto_update,
             update_checking: auto_check_rx.is_some(),
             update_applying: false,
+            update_prompt_open: false,
             update_info: None,
             update_status_msg: None,
             rule_search_input,
@@ -652,12 +658,25 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             match result {
                                 Ok(info) => {
                                     if info.has_update {
-                                        let msg = format!(
-                                            "发现新版本 v{}（当前 v{}）",
-                                            info.latest_version, info.current_version
-                                        );
-                                        view.update_status_msg = Some((true, msg.clone()));
-                                        view.push_toast(true, msg, cx);
+                                        if silent && view.auto_update && !view.update_applying {
+                                            view.update_applying = true;
+                                            let msg = format!(
+                                                "发现新版本 v{}，正在自动下载并更新…",
+                                                info.latest_version
+                                            );
+                                            view.update_status_msg = Some((true, msg.clone()));
+                                            view.push_toast(true, msg, cx);
+                                            let rx = view.actions.apply_update(info.clone());
+                                            Self::spawn_bg_receiver(rx, cx);
+                                        } else {
+                                            let msg = format!(
+                                                "发现新版本 v{}（当前 v{}）",
+                                                info.latest_version, info.current_version
+                                            );
+                                            view.update_status_msg = Some((true, msg.clone()));
+                                            view.update_prompt_open = true;
+                                            view.push_toast(true, msg, cx);
+                                        }
                                     } else {
                                         let msg = format!(
                                             "当前已是最新版本 v{}",
@@ -1245,6 +1264,7 @@ impl<A: ConsoleActions> Render for ConsoleView<A> {
         let is_maximized = window.is_maximized();
 
         div()
+            .relative()
             .size_full()
             .bg(pal.page_bg)
             .text_color(pal.ink_primary)
@@ -1253,8 +1273,13 @@ impl<A: ConsoleActions> Render for ConsoleView<A> {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.has_active_subpage() {
-                    this.close_active_drawer(cx);
+                if ev.keystroke.key == "escape" {
+                    if this.update_prompt_open && !this.update_applying {
+                        this.update_prompt_open = false;
+                        cx.notify();
+                    } else if this.has_active_subpage() {
+                        this.close_active_drawer(cx);
+                    }
                 }
             }))
             // 完全自定义 44px 一体化顶栏（支持拖拽、双击最大化、Windows 11 原生贴靠菜单与红底悬停关闭按钮）
@@ -1510,11 +1535,15 @@ impl<A: ConsoleActions> Render for ConsoleView<A> {
                             .when_some(self.render_toast(pal, cx), |el, toast| el.child(toast)),
                     ),
             )
+            .when_some(
+                self.render_update_prompt_modal(pal, cx),
+                |el, modal| el.child(modal),
+            )
     }
 }
 
-/// 启动 GPUI 管理后台窗口。
-pub fn run_console_window<A: ConsoleActions>(init: ConsoleInit, actions: A) -> Result<(), String> {
+/// 按实际主题（支持 `PYLAIOS_TEST_THEME` 覆盖）创建并展示管理后台主窗口。
+fn open_console_window<A: ConsoleActions>(init: ConsoleInit, actions: A, cx: &mut gpui_kit::App) {
     let theme = match std::env::var("PYLAIOS_TEST_THEME")
         .unwrap_or_default()
         .to_ascii_lowercase()
@@ -1525,33 +1554,75 @@ pub fn run_console_window<A: ConsoleActions>(init: ConsoleInit, actions: A) -> R
         "system" => ThemeMode::System,
         _ => init.theme,
     };
-    let init_cell = std::cell::RefCell::new(Some((init, actions)));
+    apply_pylaios_theme(theme, cx);
+
+    let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Pylaios".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_min_size: Some(size(px(900.), px(600.))),
+        ..Default::default()
+    };
+
+    let pair = (init, actions);
+    gpui_kit::open_window(opts, cx, move |window, cx| {
+        let (init, actions) = pair;
+        cx.new(|cx| ConsoleView::new(init, actions, window, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+/// 启动 GPUI 管理后台窗口。
+pub fn run_console_window<A: ConsoleActions>(init: ConsoleInit, actions: A) -> Result<(), String> {
+    gpui_kit::application()
+        .with_assets(PylaiosAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(false);
+            open_console_window(init, actions, cx);
+        });
+    Ok(())
+}
+
+/// 启动管理后台窗口，并在 GPUI 平台初始化期间后台并行读取配置、数据库与系统关联状态。
+pub fn run_console_window_deferred<A, F>(loader: F) -> Result<(), String>
+where
+    A: ConsoleActions + Send + 'static,
+    F: FnOnce() -> Result<(ConsoleInit, A), String> + Send + 'static,
+{
+    let payload = std::thread::spawn(loader);
+    let error_slot: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let error_writer = std::sync::Arc::clone(&error_slot);
 
     gpui_kit::application()
         .with_assets(PylaiosAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(false);
-            apply_pylaios_theme(theme, cx);
-
-            let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
-            let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Pylaios".into()),
-                    appears_transparent: true,
-                    traffic_light_position: None,
-                }),
-                window_min_size: Some(size(px(900.), px(600.))),
-                ..Default::default()
-            };
-
-            let pair = init_cell.borrow_mut().take();
-            gpui_kit::open_window(opts, cx, move |window, cx| {
-                let (init, actions) = pair.expect("console init taken once");
-                cx.new(|cx| ConsoleView::new(init, actions, window, cx))
-            })
-            .detach_and_log_err(cx);
+            match payload.join() {
+                Ok(Ok((init, actions))) => open_console_window(init, actions, cx),
+                Ok(Err(err)) => {
+                    if let Ok(mut slot) = error_writer.lock() {
+                        *slot = Some(err);
+                    }
+                    cx.quit();
+                }
+                Err(_) => {
+                    if let Ok(mut slot) = error_writer.lock() {
+                        *slot = Some("准备管理后台初始数据时后台线程异常退出".to_string());
+                    }
+                    cx.quit();
+                }
+            }
         });
-    Ok(())
+
+    match error_slot.lock() {
+        Ok(slot) => slot.clone().map_or(Ok(()), Err),
+        Err(_) => Err("读取管理后台启动错误状态失败".to_string()),
+    }
 }

@@ -666,7 +666,9 @@ impl<A: PickerActions> PickerView<A> {
         cx: &mut Context<Self>,
     ) -> Self {
         let icons = cached_icons_into_images(init.initial_icons);
-        let bg_rx = actions.start_icon_loader(true);
+        // 冷启动预取已命中全部图标时不再后台重开数据库；预热宿主则复用已解码的 RenderImage。
+        let need_icons = init.apps.iter().any(|a| !icons.contains_key(&a.id));
+        let bg_rx = actions.start_icon_loader(need_icons);
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入应用名、拼音或别名快速筛选…"));
@@ -2338,7 +2340,7 @@ impl<A: PickerActions> Render for PickerView<A> {
                                             .cursor_pointer()
                                             .tooltip(|window, cx| {
                                                 pylaios_tooltip(
-                                                    "以管理员权限 (UAC) 启动所选应用",
+                                                    "以管理员身份启动所选应用",
                                                     window,
                                                     cx,
                                                 )
@@ -2438,8 +2440,8 @@ impl<A: PickerActions> Render for PickerView<A> {
     }
 }
 
-/// 启动 GPUI 选择器独立浮层窗口（回退模式：当预热宿主未运行时使用）。
-pub fn run_picker_window<A: PickerActions>(init: PickerInit, actions: A) -> Result<(), String> {
+/// 按实际主题（支持 `PYLAIOS_TEST_THEME` 覆盖）创建并展示选择器浮层。
+fn open_picker_window<A: PickerActions>(init: PickerInit, actions: A, cx: &mut gpui_kit::App) {
     let theme = match std::env::var("PYLAIOS_TEST_THEME")
         .unwrap_or_default()
         .to_ascii_lowercase()
@@ -2450,41 +2452,84 @@ pub fn run_picker_window<A: PickerActions>(init: PickerInit, actions: A) -> Resu
         "system" => ThemeMode::System,
         _ => init.theme,
     };
-    let init_cell = std::cell::RefCell::new(Some((init, actions)));
+    apply_pylaios_theme(theme, cx);
+
+    let bounds = Bounds::centered(None, size(px(624.), px(540.)), cx);
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Pylaios — 选择打开方式".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Opaque,
+        ..Default::default()
+    };
+
+    let pair = (init, actions);
+    gpui_kit::open_window(opts, cx, move |window, cx| {
+        let (init, actions) = pair;
+        cx.new(|cx| PickerView::new(init, actions, false, true, window, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+/// 启动 GPUI 选择器独立浮层窗口（回退模式：当预热宿主未运行时使用）。
+pub fn run_picker_window<A: PickerActions>(init: PickerInit, actions: A) -> Result<(), String> {
+    gpui_kit::application()
+        .with_assets(PylaiosAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(false);
+            open_picker_window(init, actions, cx);
+        });
+    Ok(())
+}
+
+/// 启动选择器独立浮层，并在 GPUI 平台（Direct3D/DirectWrite）初始化期间于后台线程并行准备初始数据。
+/// 这样冷启动关键路径只等待「平台初始化」与「数据准备」中较慢的一个，而不是两者串行相加。
+pub fn run_picker_window_deferred<A, F>(loader: F) -> Result<(), String>
+where
+    A: PickerActions + Send + 'static,
+    F: FnOnce() -> Result<(PickerInit, A), String> + Send + 'static,
+{
+    let payload = std::thread::spawn(loader);
+    let error_slot: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let error_writer = Arc::clone(&error_slot);
 
     gpui_kit::application()
         .with_assets(PylaiosAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(false);
-            apply_pylaios_theme(theme, cx);
-
-            let bounds = Bounds::centered(None, size(px(624.), px(540.)), cx);
-            let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Pylaios — 选择打开方式".into()),
-                    appears_transparent: true,
-                    traffic_light_position: None,
-                }),
-                focus: true,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: true,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Opaque,
-                ..Default::default()
-            };
-
-            let pair = init_cell.borrow_mut().take();
-            gpui_kit::open_window(opts, cx, move |window, cx| {
-                let (init, actions) = pair.expect("picker init taken once");
-                cx.new(|cx| PickerView::new(init, actions, false, true, window, cx))
-            })
-            .detach_and_log_err(cx);
+            match payload.join() {
+                Ok(Ok((init, actions))) => open_picker_window(init, actions, cx),
+                Ok(Err(err)) => {
+                    if let Ok(mut slot) = error_writer.lock() {
+                        *slot = Some(err);
+                    }
+                    cx.quit();
+                }
+                Err(_) => {
+                    if let Ok(mut slot) = error_writer.lock() {
+                        *slot = Some("准备选择器初始数据时后台线程异常退出".to_string());
+                    }
+                    cx.quit();
+                }
+            }
         });
-    Ok(())
+
+    match error_slot.lock() {
+        Ok(slot) => slot.clone().map_or(Ok(()), Err),
+        Err(_) => Err("读取选择器启动错误状态失败".to_string()),
+    }
 }
 
 /// 启动常驻预热 GPUI 选择器宿主：提前完成 Direct3D/DirectWrite/图标缓存初始化并隐藏待命，

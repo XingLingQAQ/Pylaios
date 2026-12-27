@@ -30,7 +30,8 @@ use pylaios_router::{parse_trusted_dir_config, read_dir_config_in};
 use pylaios_ui::{
     ConsoleActions, ConsoleBgEvent, ConsoleInit, EditAppInput, NewAppInput, PickerActions,
     PickerBgEvent, PickerHostCommand, PickerInit, UpdateAppOutcome, UpdateCheckUiInfo,
-    build_file_peek, run_console_window, run_picker_host_window, run_picker_window,
+    build_file_peek, run_console_window_deferred, run_picker_host_window,
+    run_picker_window_deferred,
 };
 use routing::{
     PickerLaunchOptions, RouteDispatchOutcome, apply_picker_candidate_rules, evaluate_and_dispatch,
@@ -901,6 +902,7 @@ fn build_picker_payload(
     paths: &StoragePaths,
     files: &[PathBuf],
     opts: PickerLaunchOptions,
+    prefetch_cached_icons: bool,
 ) -> Result<(PickerInit, DaemonPickerActions)> {
     let cfg = load_or_create_config(&paths.config_file)?;
     let store = StateStore::open(&paths.state_db)?;
@@ -943,7 +945,6 @@ fn build_picker_payload(
         .or(web.then_some("url"))
         .and_then(|ext| store.query_ext_frecency(ext, &dir_hash, now_unix_secs()).ok())
         .unwrap_or_default();
-    drop(store);
 
     let has_filter = !opts.filter_candidates.is_empty();
     let (filtered_apps, pinned_candidates) = apply_picker_candidate_rules(
@@ -952,6 +953,17 @@ fn build_picker_payload(
         &opts.filter_candidates,
         &opts.pin_candidates,
     );
+    // 冷启动时只读命中缓存（不触发 Shell/GDI 提取），让首帧直接带图标；
+    // 缺失或损坏的条目由窗口打开后的后台加载线程增量补齐。
+    let initial_icons = if prefetch_cached_icons {
+        store.load_cached_icons(&filtered_apps).unwrap_or_else(|err| {
+            eprintln!("[Pylaios] 预取图标缓存失败，将回退后台加载: {err}");
+            HashMap::new()
+        })
+    } else {
+        HashMap::new()
+    };
+    drop(store);
 
     let init = PickerInit {
         target_title,
@@ -960,7 +972,7 @@ fn build_picker_payload(
         target_count: files.len(),
         apps: filtered_apps.clone(),
         profiles: cfg.profiles.clone(),
-        initial_icons: HashMap::new(),
+        initial_icons,
         theme: cfg.general.theme,
         layout: cfg.general.picker_layout,
         window_position: cfg.general.window_position,
@@ -1004,8 +1016,14 @@ fn run_picker(
     ) else {
         return Ok(());
     };
-    let (init, actions) = build_picker_payload(exe_path, paths, files, opts)?;
-    let res = run_picker_window(init, actions).map_err(|e| anyhow!("运行 Picker 窗口失败: {e}"));
+    let exe_bg = exe_path.to_path_buf();
+    let paths_bg = paths.clone();
+    let files_bg = files.to_vec();
+    let res = run_picker_window_deferred(move || {
+        build_picker_payload(&exe_bg, &paths_bg, &files_bg, opts, true)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .map_err(|e| anyhow!("运行 Picker 窗口失败: {e}"));
     drop(_single_guard);
     res
 }
@@ -1086,7 +1104,7 @@ fn run_picker_host(exe_path: &Path, paths: &StoragePaths) -> Result<()> {
                     filter_candidates,
                     pin_candidates,
                 };
-                match build_picker_payload(&exe_bg, &paths_bg, &file_paths, opts) {
+                match build_picker_payload(&exe_bg, &paths_bg, &file_paths, opts, false) {
                     Ok((init, actions)) => {
                         if cmd_tx
                             .send(PickerHostCommand::Show(Box::new(init), actions))
@@ -1866,6 +1884,19 @@ impl ConsoleActions for DaemonConsoleActions {
         Ok(())
     }
 
+    fn toggle_auto_update(&mut self, enabled: bool) -> Result<(), String> {
+        patch_general_settings_ext(
+            &self.paths.config_file,
+            &GeneralSettingsPatch {
+                auto_update: Some(enabled),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| format!("保存自动更新配置失败: {e}"))?;
+        self.cfg.general.auto_update = enabled;
+        Ok(())
+    }
+
     fn toggle_incognito(&mut self, enabled: bool) -> Result<(), String> {
         patch_general_settings_ext(
             &self.paths.config_file,
@@ -1957,12 +1988,11 @@ fn run_cli_update(exe_path: &Path, paths: &StoragePaths, check_only: bool) -> Re
     Ok(())
 }
 
-fn run_console(exe_path: &Path, paths: &StoragePaths) -> Result<()> {
-    let Some(_single_guard) =
-        pylaios_win_bridge::acquire_single_instance("Local\\Pylaios.Console.SingleInstance", "Pylaios")
-    else {
-        return Ok(());
-    };
+/// 读取管理后台初始数据（配置、数据库快照与系统关联状态）。
+fn build_console_payload(
+    exe_path: &Path,
+    paths: &StoragePaths,
+) -> Result<(ConsoleInit, DaemonConsoleActions)> {
     let cfg = load_or_create_config(&paths.config_file)?;
     let store = StateStore::open(&paths.state_db)?;
     let mut initial_apps = dedup_apps_by_exec_path(store.list_apps(true)?);
@@ -1995,6 +2025,7 @@ fn run_console(exe_path: &Path, paths: &StoragePaths) -> Result<()> {
         quick_preview: cfg.general.enable_quick_preview,
         autostart: pylaios_win_bridge::is_autostart_enabled(exe_path),
         auto_check_updates: cfg.general.auto_check_updates,
+        auto_update: cfg.general.auto_update,
         current_version: env!("CARGO_PKG_VERSION").to_string(),
         incognito: cfg.general.incognito,
         history_keep_days: cfg.general.history_days,
@@ -2009,8 +2040,21 @@ fn run_console(exe_path: &Path, paths: &StoragePaths) -> Result<()> {
         cfg,
         initial_apps_for_bg: initial_apps,
     };
+    Ok((init, actions))
+}
 
-    let res = run_console_window(init, actions).map_err(|e| anyhow!("运行管理后台窗口失败: {e}"));
+fn run_console(exe_path: &Path, paths: &StoragePaths) -> Result<()> {
+    let Some(_single_guard) =
+        pylaios_win_bridge::acquire_single_instance("Local\\Pylaios.Console.SingleInstance", "Pylaios")
+    else {
+        return Ok(());
+    };
+    let exe_bg = exe_path.to_path_buf();
+    let paths_bg = paths.clone();
+    let res = run_console_window_deferred(move || {
+        build_console_payload(&exe_bg, &paths_bg).map_err(|e| format!("{e:#}"))
+    })
+    .map_err(|e| anyhow!("运行管理后台窗口失败: {e}"));
     drop(_single_guard);
     res
 }

@@ -80,6 +80,118 @@ fn trim_idle_working_set() {
     }
 }
 
+/// 后台自动检查更新线程：启动延迟 12 秒后检查，随后每 12 小时复查一次。
+/// - 开启“自动更新”时静默下载并应用更新；
+/// - 关闭“自动更新”时弹出系统提示框询问用户是否立即更新。
+#[cfg(windows)]
+fn spawn_daemon_update_checker(
+    exe_path: PathBuf,
+    paths: StoragePaths,
+    stop_flag: Arc<AtomicBool>,
+) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+        MessageBoxW,
+    };
+    use windows::core::PCWSTR;
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn sleep_interruptible(secs: u64, stop: &AtomicBool) -> bool {
+        for _ in 0..secs {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        !stop.load(Ordering::Relaxed)
+    }
+
+    std::thread::spawn(move || {
+        // 避免与开机登录高峰争抢网络和 CPU
+        if !sleep_interruptible(12, &stop_flag) {
+            return;
+        }
+        let mut last_prompted_tag: Option<String> = None;
+
+        loop {
+            if let Ok(cfg) = load_or_create_config(&paths.config_file)
+                && cfg.general.auto_check_updates
+            {
+                match pylaios_win_bridge::check_latest_release(
+                    env!("CARGO_PKG_VERSION"),
+                    !paths.portable,
+                ) {
+                    Ok(info) if info.has_update => {
+                        if last_prompted_tag.as_deref() != Some(info.tag_name.as_str()) {
+                            last_prompted_tag = Some(info.tag_name.clone());
+                            if cfg.general.auto_update {
+                                if let Err(err) = pylaios_win_bridge::download_and_apply_update(
+                                    &info,
+                                    &exe_path,
+                                    paths.portable,
+                                ) {
+                                    eprintln!("[Pylaios] 后台自动更新失败: {err}");
+                                }
+                            } else {
+                                let title = to_wide("Pylaios 发现新版本");
+                                let body = to_wide(&format!(
+                                    "检测到 Pylaios 新版本 v{}（当前版本 v{}）。\n\n是否立即下载并更新？",
+                                    info.latest_version, info.current_version
+                                ));
+                                let choice = unsafe {
+                                    MessageBoxW(
+                                        None,
+                                        PCWSTR(body.as_ptr()),
+                                        PCWSTR(title.as_ptr()),
+                                        MB_YESNO
+                                            | MB_ICONINFORMATION
+                                            | MB_SETFOREGROUND
+                                            | MB_TOPMOST,
+                                    )
+                                };
+                                if choice == IDYES
+                                    && let Err(err) = pylaios_win_bridge::download_and_apply_update(
+                                        &info,
+                                        &exe_path,
+                                        paths.portable,
+                                    )
+                                {
+                                    let err_title = to_wide("Pylaios 更新失败");
+                                    let err_body = to_wide(&format!(
+                                        "自动更新失败：{err}\n\n请稍后在“设置 → 软件更新”中重试。"
+                                    ));
+                                    unsafe {
+                                        let _ = MessageBoxW(
+                                            None,
+                                            PCWSTR(err_body.as_ptr()),
+                                            PCWSTR(err_title.as_ptr()),
+                                            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("[Pylaios] 后台自动检查更新失败: {err}");
+                    }
+                }
+            }
+
+            // 每 12 小时复查一次
+            if !sleep_interruptible(12 * 3600, &stop_flag) {
+                return;
+            }
+        }
+    });
+}
+
 fn trigger_selection_route(exe_path: &Path, paths: &StoragePaths) {
     let selected = match capture_foreground_explorer_selection() {
         Ok(items) => items,
@@ -222,6 +334,11 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
     }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    spawn_daemon_update_checker(
+        exe_path.to_path_buf(),
+        paths.clone(),
+        Arc::clone(&stop_flag),
+    );
     let stop_bg = Arc::clone(&stop_flag);
     let stop_event_bg = Arc::clone(&stop_event);
     let exe_bg = exe_path.to_path_buf();

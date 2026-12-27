@@ -116,7 +116,7 @@ impl SetupActions for DaemonSetupActions {
                     let _ = tx.send(SetupProgressEvent::Finished {
                         installed_exe: Some(target_exe.clone()),
                         summary: format!(
-                            "已安装至 {}，后台守护进程与预热选择器已启动就绪。",
+                            "已安装至 {}，Pylaios 已启动并准备就绪。",
                             target_exe.display()
                         ),
                     });
@@ -149,7 +149,7 @@ impl SetupActions for DaemonSetupActions {
                     let summary = if opts.purge_user_data {
                         "系统集成、程序目录及个人配置均已清理完成。".to_string()
                     } else {
-                        "系统集成与程序目录已清理，个人配置与路由规则已保留在 %APPDATA%\\Pylaios。"
+                        "程序与系统集成已清理，个人配置与路由规则已为你保留。"
                             .to_string()
                     };
                     let _ = tx.send(SetupProgressEvent::Finished {
@@ -206,14 +206,14 @@ fn execute_install_steps(
     pylaios_win_bridge::create_start_menu_shortcut(&target_exe)
         .context("创建开始菜单快捷方式失败")?;
     pylaios_win_bridge::register_uninstall_entry(&opts.install_dir, &target_exe, APP_VERSION)
-        .context("写入 Windows 已安装应用注册表项失败")?;
+        .context("添加到已安装应用列表失败")?;
     on_event(SetupProgressEvent::StepDone { index: 2 });
 
     // Step 3: 应用 HKCU 集成与同步已有规则关联
     on_event(SetupProgressEvent::StepStarted { index: 3 });
     if opts.enable_openwith {
         pylaios_win_bridge::enable_com_openwith_takeover(&target_exe)
-            .context("注册 HKCU 系统“打开方式”接管失败")?;
+            .context("配置系统“打开方式”接管失败")?;
     }
     if opts.enable_context_menu {
         menu::register_classic_menu(&target_exe).context("注册资源管理器右键菜单失败")?;
@@ -241,7 +241,7 @@ fn execute_install_steps(
     // Step 4: 拉起后台守护进程（并自动预热选择器）
     on_event(SetupProgressEvent::StepStarted { index: 4 });
     if launch_daemon {
-        spawn_detached(&target_exe, &["daemon"]).context("启动 Pylaios 后台守护进程失败")?;
+        spawn_detached(&target_exe, &["daemon"]).context("启动 Pylaios 后台服务失败")?;
     }
     on_event(SetupProgressEvent::StepDone { index: 4 });
 

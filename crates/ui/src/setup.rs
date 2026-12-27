@@ -150,15 +150,15 @@ impl<A: SetupActions> SetupView<A> {
     fn begin_install(&mut self, cx: &mut Context<Self>) {
         self.steps = vec![
             SetupStepRow {
-                label: "停止运行中的后台守护进程与选择器宿主".into(),
+                label: "正在停止运行中的 Pylaios 服务".into(),
                 state: StepState::Active,
             },
             SetupStepRow {
-                label: "原子写入核心程序到目标目录".into(),
+                label: "正在复制程序文件到目标目录".into(),
                 state: StepState::Pending,
             },
             SetupStepRow {
-                label: "创建开始菜单快捷方式并注册卸载项（HKCU）".into(),
+                label: "创建开始菜单快捷方式并添加到应用列表".into(),
                 state: StepState::Pending,
             },
             SetupStepRow {
@@ -166,7 +166,7 @@ impl<A: SetupActions> SetupView<A> {
                 state: StepState::Pending,
             },
             SetupStepRow {
-                label: "启动后台守护进程并预热选择器".into(),
+                label: "启动 Pylaios 后台服务".into(),
                 state: StepState::Pending,
             },
         ];
@@ -182,7 +182,7 @@ impl<A: SetupActions> SetupView<A> {
         self.mode = SetupMode::Uninstall;
         self.steps = vec![
             SetupStepRow {
-                label: "停止运行中的后台守护进程与选择器宿主".into(),
+                label: "正在停止运行中的 Pylaios 服务".into(),
                 state: StepState::Active,
             },
             SetupStepRow {
@@ -190,7 +190,7 @@ impl<A: SetupActions> SetupView<A> {
                 state: StepState::Pending,
             },
             SetupStepRow {
-                label: "移除开机自启、开始菜单快捷方式与卸载注册表项".into(),
+                label: "移除开机自启、快捷方式与应用列表记录".into(),
                 state: StepState::Pending,
             },
             SetupStepRow {
@@ -401,7 +401,7 @@ impl<A: SetupActions> SetupView<A> {
                     "检测到已安装版本，升级过程将完整保留你的规则与配置".into()
                 }
             }
-            SetupMode::Uninstall => "卸载后将自动还原当前用户注册表接管，不影响系统组件".into(),
+            SetupMode::Uninstall => "卸载后自动恢复系统默认打开方式，不影响系统组件".into(),
         };
 
         div()
@@ -568,7 +568,7 @@ impl<A: SetupActions> SetupView<A> {
                                 pal,
                                 "setup-sw-openwith",
                                 "接管系统“打开方式”与未知后缀",
-                                "纯当前用户 HKCU 写入，无需管理员权限，卸载随时还原",
+                                "仅对当前账户生效，无需管理员权限，卸载随时还原",
                                 self.enable_openwith,
                                 |this, v, _| this.enable_openwith = v,
                                 cx,
@@ -585,8 +585,8 @@ impl<A: SetupActions> SetupView<A> {
                             .child(self.render_option_row(
                                 pal,
                                 "setup-sw-autostart",
-                                "登录时启动守护进程并预热选择器",
-                                "空闲内存约 1–13 MB、0% 空闲 CPU，触发选择器瞬间弹出",
+                                "开机自动启动，随时快速呼出选择器",
+                                "轻量驻留后台，几乎不占系统资源，随点随开",
                                 self.enable_autostart,
                                 |this, v, _| this.enable_autostart = v,
                                 cx,
@@ -686,7 +686,7 @@ impl<A: SetupActions> SetupView<A> {
                                 div()
                                     .text_xs()
                                     .text_color(pal.ink_muted)
-                                    .child("仅当前用户 · 零 UAC 弹窗"),
+                                    .child("仅当前账户 · 无需管理员权限"),
                             ),
                     )
                     .child(
@@ -756,7 +756,7 @@ impl<A: SetupActions> SetupView<A> {
                                 div()
                                     .text_xs()
                                     .text_color(pal.ink_secondary)
-                                    .child("• 停止后台守护进程与预热选择器宿主"),
+                                    .child("• 停止运行中的 Pylaios 后台服务"),
                             )
                             .child(
                                 div()
@@ -778,7 +778,7 @@ impl<A: SetupActions> SetupView<A> {
                         pal,
                         "setup-sw-purge",
                         "同时删除个人配置、路由规则与历史记录",
-                        "关闭时将保留 %APPDATA%\\Pylaios，方便日后重装直接恢复",
+                        "保留个人配置与路由规则，方便日后重装恢复",
                         self.purge_user_data,
                         |this, v, _| this.purge_user_data = v,
                         cx,

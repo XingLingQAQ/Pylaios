@@ -256,6 +256,7 @@ pub struct GeneralSettingsPatch<'a> {
     pub enable_quick_preview: Option<bool>,
     pub autostart: Option<bool>,
     pub auto_check_updates: Option<bool>,
+    pub auto_update: Option<bool>,
     pub incognito: Option<bool>,
     pub history_days: Option<u32>,
 }
@@ -355,6 +356,9 @@ pub fn patch_general_settings_ext(
     }
     if let Some(auto_check_updates) = patch.auto_check_updates {
         general["auto_check_updates"] = value(auto_check_updates);
+    }
+    if let Some(auto_update) = patch.auto_update {
+        general["auto_update"] = value(auto_update);
     }
     if let Some(incognito) = patch.incognito {
         general["incognito"] = value(incognito);

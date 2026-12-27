@@ -40,7 +40,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
         });
         let dir_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(r"输入目录路径或点击右侧选择，如 D:\Project\OpenFlow")
+                .placeholder("输入或选择目标文件夹路径")
         });
         let ancestors = cx.new(|cx| {
             InputState::new(window, cx)
@@ -558,13 +558,13 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(div().text_xs().text_color(pal.ink_secondary).child("MIME 前缀"))
+                            .child(div().text_xs().text_color(pal.ink_secondary).child("文件类型前缀（如 text/、image/）"))
                             .child(Input::new(&draft.mime_prefix)),
                     )
                     .child({
                         let v = view.clone();
                         Checkbox::new("rule-zone-id")
-                            .label("仅匹配互联网下载文件（NTFS Zone.Identifier ≥ 3）")
+                            .label("仅匹配来自互联网下载的文件")
                             .checked(draft.zone_id_enabled)
                             .on_click(move |checked, _, cx| {
                                 let checked = *checked;
