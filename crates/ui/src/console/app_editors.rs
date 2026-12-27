@@ -1,6 +1,33 @@
 use super::*;
 
 impl<A: ConsoleActions> ConsoleView<A> {
+    fn category_input(&self, input: &Entity<InputState>, pal: Palette) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(pal.ink_secondary)
+                    .child("应用分类 · 选择已有分类或输入主分类/子分支（留空为其他）"),
+            )
+            .child(Input::new(input).cleanable(true))
+            .child(div().flex().flex_wrap().gap(px(4.)).children(
+                self.category_choices().enumerate().map(|(i, path)| {
+                    let input = input.clone();
+                    let path = path.to_owned();
+                    Button::new(("assign-category", i))
+                        .xsmall()
+                        .label(path.clone())
+                        .on_click(move |_, window, cx| {
+                            input.update(cx, |s, cx| s.set_value(path.clone(), window, cx))
+                        })
+                }),
+            ))
+            .into_any_element()
+    }
+
     pub(super) fn open_add_app_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("留空则自动使用文件名"));
         let exec_path =
@@ -15,6 +42,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
         self.close_active_drawer(cx);
         self.bump_page_anim();
         self.app_add_draft = Some(AppAddDraft {
+            category: cx.new(|cx| InputState::new(window, cx).placeholder("如 代码与文本/编辑器").default_value(self.category_filter.clone().unwrap_or_default())),
             name,
             exec_path: exec_path.clone(),
             default_args,
@@ -137,6 +165,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             )
                             .child(Input::new(&draft.name)),
                     )
+                    .child(self.category_input(&draft.category, pal))
                     .child(
                         div()
                             .flex()
@@ -244,6 +273,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
             return;
         };
         let input = NewAppInput {
+            category: draft.category.read(cx).value().to_string(),
             name: draft.name.read(cx).value().to_string(),
             exec_path: draft.exec_path.read(cx).value().to_string(),
             default_args_raw: draft.default_args.read(cx).value().to_string(),
@@ -254,6 +284,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
             Ok((apps, new_icons)) => {
                 self.apps = apps;
                 self.icons.extend(cached_icons_into_images(new_icons));
+                self.remember_app_categories();
                 self.app_add_draft = None;
                 self.notify_ok("已添加应用到应用库", window, cx);
                 cx.notify();
@@ -307,12 +338,14 @@ impl<A: ConsoleActions> ConsoleView<A> {
         self.close_active_drawer(cx);
         self.bump_page_anim();
         self.app_edit_draft = Some(AppEditDraft {
+            category: cx.new(|cx| InputState::new(window, cx).default_value(app.category.clone())),
             app_id: app.id.clone(),
             name,
             exec_path,
             default_args,
             working_dir,
             aliases,
+            editing_profile_key: None,
             prof_label,
             prof_args,
             prof_cwd,
@@ -335,6 +368,11 @@ impl<A: ConsoleActions> ConsoleView<A> {
             .collect();
 
         let v_add_prof = view.clone();
+        let v_cancel_prof = view.clone();
+        let edit_exec_ent = draft.exec_path.clone();
+        let edit_cwd_ent = draft.working_dir.clone();
+        let edit_prof_cwd_ent = draft.prof_cwd.clone();
+        let editing_key = draft.editing_profile_key.clone();
         div()
             .flex()
             .flex_col()
@@ -358,6 +396,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .text_color(pal.ink_secondary)
                             .child("应用属性（支持全字段修改）"),
                     )
+                    .child(self.category_input(&draft.category, pal))
                     .child(
                         div()
                             .flex()
@@ -382,7 +421,48 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .text_color(pal.ink_secondary)
                                     .child("可执行文件路径"),
                             )
-                            .child(Input::new(&draft.exec_path)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&draft.exec_path)),
+                                    )
+                                    .child(div().flex_shrink_0().child(
+                                        Button::new("browse-edit-exe").label("浏览…").on_click(
+                                            move |_, window, cx| {
+                                                let receiver =
+                                                    cx.prompt_for_paths(PathPromptOptions {
+                                                        files: true,
+                                                        directories: false,
+                                                        multiple: false,
+                                                        prompt: Some("选择应用程序".into()),
+                                                    });
+                                                let exec_ent = edit_exec_ent.clone();
+                                                window
+                                                    .spawn(cx, async move |cx| {
+                                                        if let Ok(Ok(Some(paths))) = receiver.await
+                                                            && let Some(p) =
+                                                                paths.into_iter().next()
+                                                        {
+                                                            let s =
+                                                                p.to_string_lossy().into_owned();
+                                                            let _ = cx.update(|window, cx| {
+                                                                exec_ent.update(cx, |st, cx| {
+                                                                    st.set_value(s, window, cx);
+                                                                });
+                                                            });
+                                                        }
+                                                    })
+                                                    .detach();
+                                            },
+                                        ),
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -408,7 +488,48 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .text_color(pal.ink_secondary)
                                     .child("工作目录"),
                             )
-                            .child(Input::new(&draft.working_dir)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&draft.working_dir)),
+                                    )
+                                    .child(div().flex_shrink_0().child(
+                                        Button::new("browse-edit-cwd").label("浏览…").on_click(
+                                            move |_, window, cx| {
+                                                let receiver =
+                                                    cx.prompt_for_paths(PathPromptOptions {
+                                                        files: false,
+                                                        directories: true,
+                                                        multiple: false,
+                                                        prompt: Some("选择工作目录".into()),
+                                                    });
+                                                let cwd_ent = edit_cwd_ent.clone();
+                                                window
+                                                    .spawn(cx, async move |cx| {
+                                                        if let Ok(Ok(Some(paths))) = receiver.await
+                                                            && let Some(p) =
+                                                                paths.into_iter().next()
+                                                        {
+                                                            let s =
+                                                                p.to_string_lossy().into_owned();
+                                                            let _ = cx.update(|window, cx| {
+                                                                cwd_ent.update(cx, |st, cx| {
+                                                                    st.set_value(s, window, cx);
+                                                                });
+                                                            });
+                                                        }
+                                                    })
+                                                    .detach();
+                                            },
+                                        ),
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -450,16 +571,24 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .enumerate()
                                     .map(|(i, (key, prof))| {
                                         let v_run = view.clone();
+                                        let v_edit = view.clone();
                                         let v_rm = view.clone();
                                         let k_run = key.clone();
+                                        let k_edit = key.clone();
                                         let k_rm = key.clone();
+                                        let prof_for_edit = prof.clone();
+                                        let is_editing = editing_key.as_deref() == Some(key.as_str());
                                         let aid = prof.app_id.clone();
                                         div()
                                             .p(px(8.))
                                             .rounded(px(8.))
-                                            .bg(pal.surface_bg)
+                                            .bg(if is_editing { pal.subtle_bg } else { pal.surface_bg })
                                             .border_1()
-                                            .border_color(pal.border_subtle)
+                                            .border_color(if is_editing {
+                                                pal.primary_bg
+                                            } else {
+                                                pal.border_subtle
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -504,6 +633,22 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                     .items_center()
                                                     .gap(px(4.))
                                                     .child(
+                                                        Button::new(("prof-edit", i))
+                                                            .xsmall()
+                                                            .label("编辑")
+                                                            .tooltip("加载到下方表单修改此启动方案")
+                                                            .on_click(move |_, window, cx| {
+                                                                v_edit.update(cx, |this, cx| {
+                                                                    this.load_profile_into_draft(
+                                                                        &k_edit,
+                                                                        &prof_for_edit,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
                                                         Button::new(("prof-run", i))
                                                             .xsmall()
                                                             .label("测试")
@@ -541,6 +686,19 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                                         ) {
                                                                         Ok(profs) => {
                                                                             this.profiles = profs;
+                                                                            if this
+                                                                                .app_edit_draft
+                                                                                .as_ref()
+                                                                                .and_then(|d| {
+                                                                                    d.editing_profile_key
+                                                                                        .as_deref()
+                                                                                })
+                                                                                == Some(k_rm.as_str())
+                                                                            {
+                                                                                this.reset_profile_draft(
+                                                                                    window, cx,
+                                                                                );
+                                                                            }
                                                                             this.notify_ok(
                                                                                 "已删除启动方案",
                                                                                 window,
@@ -572,12 +730,62 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(pal.ink_secondary)
-                                    .child("新增启动方案"),
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if editing_key.is_some() {
+                                        pal.ink_primary
+                                    } else {
+                                        pal.ink_secondary
+                                    })
+                                    .child(if editing_key.is_some() {
+                                        "编辑启动方案（保存将保留原方案标识）"
+                                    } else {
+                                        "新增启动方案"
+                                    }),
                             )
                             .child(Input::new(&draft.prof_label))
                             .child(Input::new(&draft.prof_args))
-                            .child(Input::new(&draft.prof_cwd))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&draft.prof_cwd)),
+                                    )
+                                    .child(div().flex_shrink_0().child(
+                                        Button::new("browse-prof-cwd").label("浏览…").on_click(
+                                            move |_, window, cx| {
+                                                let receiver =
+                                                    cx.prompt_for_paths(PathPromptOptions {
+                                                        files: false,
+                                                        directories: true,
+                                                        multiple: false,
+                                                        prompt: Some("选择启动方案工作目录".into()),
+                                                    });
+                                                let cwd_ent = edit_prof_cwd_ent.clone();
+                                                window
+                                                    .spawn(cx, async move |cx| {
+                                                        if let Ok(Ok(Some(paths))) = receiver.await
+                                                            && let Some(p) =
+                                                                paths.into_iter().next()
+                                                        {
+                                                            let s =
+                                                                p.to_string_lossy().into_owned();
+                                                            let _ = cx.update(|window, cx| {
+                                                                cwd_ent.update(cx, |st, cx| {
+                                                                    st.set_value(s, window, cx);
+                                                                });
+                                                            });
+                                                        }
+                                                    })
+                                                    .detach();
+                                            },
+                                        ),
+                                    )),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -633,16 +841,39 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     ),
                             )
                             .child(
-                                div().flex().justify_end().child(
-                                    Button::new("prof-add-btn")
-                                        .small()
-                                        .label("保存新启动方案")
-                                        .on_click(move |_, window, cx| {
-                                            v_add_prof.update(cx, |this, cx| {
-                                                this.commit_new_profile(window, cx);
-                                            });
-                                        }),
-                                ),
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(6.))
+                                    .when(editing_key.is_some(), |el| {
+                                        el.child(
+                                            Button::new("prof-cancel-btn")
+                                                .small()
+                                                .ghost()
+                                                .label("取消编辑")
+                                                .on_click(move |_, window, cx| {
+                                                    v_cancel_prof.update(cx, |this, cx| {
+                                                        this.reset_profile_draft(window, cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("prof-add-btn")
+                                            .small()
+                                            .when(editing_key.is_some(), |b| b.primary())
+                                            .label(if editing_key.is_some() {
+                                                "更新启动方案"
+                                            } else {
+                                                "保存新启动方案"
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                v_add_prof.update(cx, |this, cx| {
+                                                    this.commit_profile(window, cx);
+                                                });
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -654,6 +885,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
             return;
         };
         let input = EditAppInput {
+            category: draft.category.read(cx).value().to_string(),
             app_id: draft.app_id,
             name: draft.name.read(cx).value().to_string(),
             exec_path: draft.exec_path.read(cx).value().to_string(),
@@ -662,9 +894,11 @@ impl<A: ConsoleActions> ConsoleView<A> {
             aliases_csv: draft.aliases.read(cx).value().to_string(),
         };
         match self.actions.update_app(input) {
-            Ok((apps, new_icons)) => {
+            Ok((apps, new_icons, profiles)) => {
                 self.apps = apps;
+                self.profiles = profiles;
                 self.icons.extend(cached_icons_into_images(new_icons));
+                self.remember_app_categories();
                 self.app_edit_draft = None;
                 self.notify_ok("应用信息已更新", window, cx);
                 cx.notify();
@@ -673,7 +907,47 @@ impl<A: ConsoleActions> ConsoleView<A> {
         }
     }
 
-    fn commit_new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_profile_into_draft(
+        &mut self,
+        key: &str,
+        prof: &LaunchProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.app_edit_draft.as_mut() else {
+            return;
+        };
+        draft.editing_profile_key = Some(key.to_string());
+        draft.prof_elevate = prof.elevate;
+        draft.prof_multi_file = prof.multi_file;
+        let label = prof.label.clone();
+        let args = shell_quote_args(&prof.args);
+        let cwd = prof.cwd.clone().unwrap_or_default();
+        let prof_label = draft.prof_label.clone();
+        let prof_args = draft.prof_args.clone();
+        let prof_cwd = draft.prof_cwd.clone();
+        prof_label.update(cx, |s, cx| s.set_value(label, window, cx));
+        prof_args.update(cx, |s, cx| s.set_value(args, window, cx));
+        prof_cwd.update(cx, |s, cx| s.set_value(cwd, window, cx));
+        cx.notify();
+    }
+
+    fn reset_profile_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.app_edit_draft.as_mut() else {
+            return;
+        };
+        draft.editing_profile_key = None;
+        draft.prof_elevate = false;
+        draft.prof_multi_file = MultiFileStrategy::Merge;
+        let prof_label = draft.prof_label.clone();
+        let prof_args = draft.prof_args.clone();
+        let prof_cwd = draft.prof_cwd.clone();
+        prof_label.update(cx, |s, cx| s.set_value("", window, cx));
+        prof_args.update(cx, |s, cx| s.set_value("", window, cx));
+        prof_cwd.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    fn commit_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.app_edit_draft.clone() else {
             return;
         };
@@ -695,42 +969,64 @@ impl<A: ConsoleActions> ConsoleView<A> {
             }
         };
         let cwd_raw = draft.prof_cwd.read(cx).value().trim().to_string();
-        let slug: String = label
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .take(12)
-            .collect();
-        let key = format!(
-            "{}_{}",
-            draft.app_id.chars().take(8).collect::<String>(),
-            if slug.is_empty() {
-                "profile".to_string()
+        let is_updating = draft.editing_profile_key.is_some();
+        let key = if let Some(existing) = draft.editing_profile_key.clone() {
+            existing
+        } else {
+            let slug: String = label
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .take(12)
+                .collect();
+            let base = format!(
+                "{}_{}",
+                draft.app_id.chars().take(8).collect::<String>(),
+                if slug.is_empty() {
+                    "profile".to_string()
+                } else {
+                    slug
+                }
+            );
+            if !self.profiles.contains_key(&base) {
+                base
             } else {
-                slug
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{base}_{n}");
+                    if !self.profiles.contains_key(&cand) {
+                        break cand;
+                    }
+                    n += 1;
+                }
             }
-        );
+        };
+        let existing_env = self
+            .profiles
+            .get(&key)
+            .map(|p| p.env.clone())
+            .unwrap_or_default();
         let profile = LaunchProfile {
             app_id: draft.app_id.clone(),
             label,
             args,
             cwd: (!cwd_raw.is_empty()).then_some(cwd_raw),
-            env: BTreeMap::new(),
+            env: existing_env,
             elevate: draft.prof_elevate,
             multi_file: draft.prof_multi_file,
         };
         match self.actions.save_launch_profile(key, profile) {
             Ok(profs) => {
                 self.profiles = profs;
-                draft
-                    .prof_label
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                draft
-                    .prof_args
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                draft
-                    .prof_cwd
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.notify_ok("已保存启动方案", window, cx);
+                self.reset_profile_draft(window, cx);
+                self.notify_ok(
+                    if is_updating {
+                        "已更新启动方案"
+                    } else {
+                        "已保存启动方案"
+                    },
+                    window,
+                    cx,
+                );
                 cx.notify();
             }
             Err(err) => self.notify_err(err, window, cx),

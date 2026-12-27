@@ -127,7 +127,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                 div()
                                     .text_xs()
                                     .text_color(pal.ink_muted)
-                                    .child("在资源管理器文件/文件夹右键菜单中快速呼出选择器"),
+                                    .child("在资源管理器文件、文件夹及目录空白处右键菜单中快速呼出选择器"),
                             ),
                     )
                     .child(
@@ -1073,20 +1073,6 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                 div()
                                     .text_xs()
                                     .text_color(pal.ink_secondary)
-                                    .child("副编辑器修饰键"),
-                            )
-                            .child(Input::new(&self.mod_secondary_input)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(pal.ink_secondary)
                                     .child("管理员提权修饰键"),
                             )
                             .child(Input::new(&self.mod_elevate_input)),
@@ -1103,16 +1089,25 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             let prof = this.profile_input.read(cx).value().trim().to_string();
                             let days_raw =
                                 this.history_days_input.read(cx).value().trim().to_string();
-                            let days = days_raw.parse::<u32>().unwrap_or(this.history_keep_days);
+                            // 先完成全部校验再依次落盘，避免前半部分已保存、后半部分报错导致 UI 与配置不一致。
+                            if let Err(msg) = pylaios_core::validate_hotkey(&hk) {
+                                this.notify_err(msg, window, cx);
+                                return;
+                            }
+                            if prof.is_empty() {
+                                this.notify_err("当前活跃场景不能为空", window, cx);
+                                return;
+                            }
+                            let days = match days_raw.parse::<u32>() {
+                                Ok(v) if v <= 3650 => v,
+                                _ => {
+                                    this.notify_err("历史保留天数需为 0～3650 的整数", window, cx);
+                                    return;
+                                }
+                            };
                             let mods = ModifierConfig {
                                 force_picker: this
                                     .mod_force_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .to_string(),
-                                secondary_edit: this
-                                    .mod_secondary_input
                                     .read(cx)
                                     .value()
                                     .trim()
@@ -1124,12 +1119,12 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .trim()
                                     .to_string(),
                             };
-                            let res = this
-                                .actions
-                                .update_hotkey(&hk)
-                                .and_then(|_| this.actions.update_active_profile(&prof))
-                                .and_then(|_| this.actions.update_history_days(days))
-                                .and_then(|_| this.actions.update_modifiers(mods.clone()));
+                            let res = this.actions.save_shortcut_settings(
+                                &hk,
+                                &prof,
+                                days,
+                                mods.clone(),
+                            );
                             match res {
                                 Ok(()) => {
                                     this.hotkey = hk;

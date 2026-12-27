@@ -1,11 +1,23 @@
 pub mod assoc;
 pub mod autostart;
 pub mod com_openwith;
+pub mod installer;
 pub mod progid;
 pub mod selection;
 pub mod single_instance;
+pub mod system_open;
 
 use thiserror::Error;
+
+/// 将字符串编码为以 NUL 结尾的 UTF-16 缓冲区（供 Win32 / COM 宽字符 API 使用）。
+#[cfg(windows)]
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -40,11 +52,20 @@ pub use autostart::{
 pub use com_openwith::{
     COM_OPENWITH_CLSID_STR, build_com_local_server_command, disable_com_openwith_takeover,
     enable_com_openwith_takeover, is_com_openwith_enabled, launch_native_openwith,
-    resolve_native_openwith_exe, run_com_embedding_server,
+    resolve_native_openwith_exe, run_com_embedding_server, upgrade_legacy_com_openwith_takeover,
+};
+pub use installer::{
+    InstalledInfo, copy_exe_atomically, create_start_menu_shortcut, default_install_dir,
+    detect_existing_installation, is_setup_binary_name, register_uninstall_entry,
+    remove_start_menu_shortcut, schedule_self_delete_dir, start_menu_shortcut_path,
+    terminate_pylaios_in_dir, unregister_uninstall_entry,
 };
 pub use progid::{
-    build_progid_name, open_windows_default_apps_settings, register_portable_progid,
-    unregister_portable_progid,
+    ROUTER_PROGID, RouterExtSyncReport, build_progid_name, open_windows_default_apps_settings,
+    register_portable_progid, sync_router_ext_associations, unregister_portable_progid,
 };
 pub use selection::capture_foreground_explorer_selection;
 pub use single_instance::{SingleInstanceGuard, acquire_single_instance};
+pub use system_open::{
+    has_system_default_handler, has_system_default_url_handler, open_with_system_default,
+};

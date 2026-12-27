@@ -4,7 +4,9 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use pylaios_core::{StoragePaths, load_or_create_config};
 use pylaios_discovery::{AppDirWatcher, DEFAULT_WATCH_DEBOUNCE};
-use pylaios_ipc::{IpcRequest, IpcResponse, PipeServer, default_pipe_name};
+use pylaios_ipc::{
+    IpcRequest, IpcResponse, PipeServer, default_pipe_name, picker_host_pipe_name, send_request,
+};
 use pylaios_win_bridge::capture_foreground_explorer_selection;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -93,12 +95,14 @@ fn trigger_selection_route(exe_path: &Path, paths: &StoragePaths) {
             return;
         }
     };
-    match evaluate_and_dispatch(paths, &cfg, &selected, false, false) {
+    let force_picker = crate::is_combo_pressed(&cfg.modifiers.force_picker);
+    let elevate = crate::is_combo_pressed(&cfg.modifiers.elevate_uac);
+    match evaluate_and_dispatch(paths, &cfg, &selected, force_picker, elevate) {
         Ok(RouteDispatchOutcome::SilentOpened(msg)) => {
             println!("[Pylaios] {msg}");
         }
-        Ok(RouteDispatchOutcome::NeedPicker(opts)) => {
-            if let Err(err) = spawn_picker_process(exe_path, &selected, &opts) {
+        Ok(RouteDispatchOutcome::NeedPicker(opts, targets)) => {
+            if let Err(err) = spawn_picker_process(exe_path, &targets, &opts) {
                 eprintln!("[Pylaios] 拉起 Picker 失败: {err:#}");
             }
         }
@@ -114,7 +118,7 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
     };
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
         TranslateMessage, WM_QUIT,
@@ -134,8 +138,25 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
         }
     }
 
-    // 1. 先注册全局快捷键 Alt+Shift+O（失败仅告警并反映在托盘菜单文案，不中止守护进程）
-    let route_hotkey = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyO);
+    // 1. 先读取配置并注册配置的全局快捷键（失败回退默认 Alt+Shift+O，仅告警不中止守护进程）
+    let cfg = load_or_create_config(&paths.config_file).unwrap_or_else(|err| {
+        eprintln!("[Pylaios] 读取配置失败，使用默认设置: {err}");
+        pylaios_core::PylaiosConfig::default()
+    });
+    let mut hotkey_text = {
+        let raw = cfg.general.hotkey.trim();
+        if !raw.is_empty() && raw.parse::<HotKey>().is_ok() {
+            raw.to_string()
+        } else {
+            if !raw.is_empty() {
+                eprintln!("[Pylaios] 配置的全局快捷键 `{raw}` 格式无效，回退默认 Alt+Shift+O");
+            }
+            "Alt+Shift+O".to_string()
+        }
+    };
+    let mut route_hotkey = hotkey_text
+        .parse::<HotKey>()
+        .unwrap_or_else(|_| HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyO));
     let hotkey_manager = match GlobalHotKeyManager::new() {
         Ok(mgr) => Some(mgr),
         Err(err) => {
@@ -143,11 +164,11 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
             None
         }
     };
-    let hotkey_id = if let Some(mgr) = &hotkey_manager {
+    let mut hotkey_id = if let Some(mgr) = &hotkey_manager {
         match mgr.register(route_hotkey) {
             Ok(()) => Some(route_hotkey.id()),
             Err(err) => {
-                eprintln!("[Pylaios] 全局快捷键 Alt+Shift+O 注册失败（可能被占用）: {err}");
+                eprintln!("[Pylaios] 全局快捷键 {hotkey_text} 注册失败（可能被占用）: {err}");
                 None
             }
         }
@@ -158,9 +179,9 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
     // 2. 先构建托盘图标与菜单，避免托盘初始化失败后遗留已启动的 IPC 线程
     let item_console = MenuItem::new("打开管理后台", true, None);
     let route_label = if hotkey_id.is_some() {
-        "打开资源管理器选中项 (Alt+Shift+O)"
+        format!("打开资源管理器选中项 ({hotkey_text})")
     } else {
-        "打开资源管理器选中项 (快捷键不可用)"
+        "打开资源管理器选中项 (快捷键不可用)".to_string()
     };
     let item_route_sel = MenuItem::new(route_label, true, None);
     let item_quit = MenuItem::new("退出 Pylaios", true, None);
@@ -188,6 +209,17 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
     let pipe_name = default_pipe_name().context("解析当前用户 Named Pipe 名称失败")?;
     let mut server = PipeServer::bind(&pipe_name).context("绑定守护进程 Named Pipe 失败")?;
     println!("Pylaios 守护进程已启动，监听管道：{}", server.pipe_name());
+
+    // 预热常驻隐藏选择器宿主（后台异步初始化 GPUI/Direct3D/图标缓存，实现双击文件 <20ms 秒弹）；
+    // LowMem 内存模式下跳过预热，改由需要时按需启动以节省常驻内存。
+    if cfg.general.memory_mode == pylaios_core::MemoryMode::LowMem {
+        println!("[Pylaios] 低内存模式：已跳过预热选择器宿主，将按需启动。");
+    } else if let Err(err) = std::process::Command::new(exe_path)
+        .arg("picker-host")
+        .spawn()
+    {
+        eprintln!("[Pylaios] 启动预热选择器宿主失败（将回退按需启动）: {err}");
+    }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_flag);
@@ -249,6 +281,10 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
                 let file_paths: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
                 let result = (|| -> Result<String> {
                     let cfg = load_or_create_config(&paths_bg.config_file)?;
+                    // 客户端显式传入的标志与当前物理修饰键（可在配置中自定义）取并集。
+                    let force_picker = force_picker
+                        || crate::is_combo_pressed(&cfg.modifiers.force_picker);
+                    let elevate = elevate || crate::is_combo_pressed(&cfg.modifiers.elevate_uac);
                     match evaluate_and_dispatch(
                         &paths_bg,
                         &cfg,
@@ -257,8 +293,8 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
                         elevate,
                     )? {
                         RouteDispatchOutcome::SilentOpened(msg) => Ok(msg),
-                        RouteDispatchOutcome::NeedPicker(opts) => {
-                            spawn_picker_process(&exe_bg, &file_paths, &opts)?;
+                        RouteDispatchOutcome::NeedPicker(opts, targets) => {
+                            spawn_picker_process(&exe_bg, &targets, &opts)?;
                             Ok("已弹出应用选择器".to_string())
                         }
                     }
@@ -271,6 +307,9 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
                     },
                 }
             }
+            IpcRequest::ShowPicker { .. } => IpcResponse::Error {
+                message: "ShowPicker 请求应发送到选择器宿主管道".to_string(),
+            },
             IpcRequest::Shutdown => IpcResponse::Accepted {
                 message: "Pylaios 守护进程正在关闭".to_string(),
             },
@@ -289,6 +328,7 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
     let console_id = item_console.id().clone();
     let route_sel_id = item_route_sel.id().clone();
     let quit_id = item_quit.id().clone();
+    let mut last_attempted_hotkey: Option<String> = None;
 
     // 启动初始化完成后主动回收空闲工作集，降低无管理后台时的内存占用
     trim_idle_working_set();
@@ -342,12 +382,56 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
             trim_idle_working_set();
         }
 
+        // 设置页修改快捷键后无需重启守护进程：周期性对比配置并在线重注册。
+        // last_attempted_hotkey 记录上一次已尝试过的目标值，避免注册失败或格式无效时每 500ms 重复刷日志与重试。
+        if let Ok(latest_cfg) = load_or_create_config(&paths.config_file) {
+            let desired = latest_cfg.general.hotkey.trim().to_string();
+            if !desired.is_empty()
+                && desired != hotkey_text
+                && last_attempted_hotkey.as_deref() != Some(desired.as_str())
+            {
+                last_attempted_hotkey = Some(desired.clone());
+                match desired.parse::<HotKey>() {
+                    Ok(new_hotkey) => {
+                        if let Some(mgr) = &hotkey_manager {
+                            if hotkey_id.is_some() {
+                                let _ = mgr.unregister(route_hotkey);
+                            }
+                            match mgr.register(new_hotkey) {
+                                Ok(()) => {
+                                    route_hotkey = new_hotkey;
+                                    hotkey_id = Some(new_hotkey.id());
+                                    hotkey_text = desired;
+                                    println!("[Pylaios] 全局快捷键已更新为 {hotkey_text}");
+                                }
+                                Err(err) => {
+                                    // 重新注册失败时恢复原快捷键，避免用户失去已有热键。
+                                    if let Err(restore_err) = mgr.register(route_hotkey) {
+                                        hotkey_id = None;
+                                        eprintln!(
+                                            "[Pylaios] 恢复原快捷键 {hotkey_text} 失败: {restore_err}"
+                                        );
+                                    }
+                                    eprintln!(
+                                        "[Pylaios] 更新后的全局快捷键 {desired} 注册失败（可能被占用）: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[Pylaios] 配置中的全局快捷键 `{desired}` 格式无效: {err}");
+                    }
+                }
+            }
+        }
+
         if stop_flag.load(Ordering::Acquire) {
             break 'msg_loop;
         }
 
         let wait_res = unsafe {
-            MsgWaitForMultipleObjects(Some(&[stop_event.0]), false, INFINITE, QS_ALLINPUT)
+            MsgWaitForMultipleObjects(Some(&[stop_event.0]), false, 500, QS_ALLINPUT)
         };
         if wait_res == WAIT_OBJECT_0 {
             break 'msg_loop;
@@ -364,6 +448,9 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
 
     // 无论因托盘 Quit、外部 Shutdown 还是异常退出，均确保停止标志置位并有界等待后台线程退出（最长 2s）
     stop_flag.store(true, Ordering::Release);
+    if let Ok(picker_pipe) = picker_host_pipe_name() {
+        let _ = send_request(&picker_pipe, &IpcRequest::Shutdown, 500);
+    }
     if let Some(watcher) = dir_watcher {
         watcher.shutdown(Duration::from_secs(2));
     }
@@ -371,7 +458,7 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
         && let Some(mgr) = &hotkey_manager
         && let Err(err) = mgr.unregister(route_hotkey)
     {
-        eprintln!("[Pylaios] 注销全局快捷键 Alt+Shift+O 失败: {err}");
+        eprintln!("[Pylaios] 注销全局快捷键 {hotkey_text} 失败: {err}");
     }
     match ipc_done_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(()) | Err(RecvTimeoutError::Disconnected) => {

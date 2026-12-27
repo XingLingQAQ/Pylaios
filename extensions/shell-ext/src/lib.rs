@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use pylaios_ipc::{IpcError, IpcRequest, IpcResponse, default_pipe_name, send_request};
+use pylaios_ipc::{IpcRequest, IpcResponse, default_pipe_name, send_request};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -117,10 +117,11 @@ fn dispatch_targets(paths: &[PathBuf], force_picker: bool) -> std::result::Resul
             Ok(other) => {
                 return Err(format!("守护进程返回未预期的 IPC 响应: {other:?}"));
             }
-            Err(IpcError::ServerNotRunning) => {
-                // 守护进程未运行时回退至拉起同目录 pylaios.exe route
+            Err(err) => {
+                // 任何 IPC 失败（服务未运行、连接被拒、超时等）都回退到直接拉起 pylaios.exe route，
+                // 保证资源管理器右键/双击入口不因守护进程异常而失效。
+                eprintln!("[Pylaios] Named Pipe 转发失败（{err}），回退为直接启动 pylaios.exe");
             }
-            Err(err) => return Err(format!("Named Pipe 转发失败: {err}")),
         }
     }
 

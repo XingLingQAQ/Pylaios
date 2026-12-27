@@ -49,22 +49,14 @@ pub fn query_windows_ext_recommendations(ext: &str) -> WindowsExtRecommendations
 #[cfg(windows)]
 mod win_impl {
     use super::{WindowsExtRecommendations, normalize_windows_path_str};
+    use crate::to_wide_null;
     use std::collections::HashSet;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
     use windows::Win32::UI::Shell::{ASSOC_FILTER_RECOMMENDED, IAssocHandler, SHAssocEnumHandlers};
     use windows::core::{PCWSTR, PWSTR};
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
 
     fn take_co_string(raw: PWSTR) -> Option<String> {
         if raw.is_null() {

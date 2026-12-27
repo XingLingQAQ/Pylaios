@@ -50,8 +50,9 @@ pub fn acquire_single_instance(
 #[cfg(windows)]
 mod win_impl {
     use super::SingleInstanceGuard;
+    use crate::to_wide_null;
     use std::ffi::OsString;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use windows::Win32::Foundation::{
         BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM,
@@ -66,13 +67,6 @@ mod win_impl {
         SetWindowPos, ShowWindow, WM_SYSCOMMAND,
     };
     use windows::core::PCWSTR;
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
 
     fn pid_file_for_mutex(mutex_name: &str) -> PathBuf {
         let safe_name: String = mutex_name

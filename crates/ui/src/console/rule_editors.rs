@@ -1,3 +1,4 @@
+mod targets;
 use super::*;
 
 impl<A: ConsoleActions> ConsoleView<A> {
@@ -34,7 +35,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
         });
         let exts = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("逗号分隔，如 rs, toml, md")
+                .placeholder("逗号分隔，如 rs, toml, md, folder（文件夹）")
                 .default_value(r.ext.join(", "))
         });
         let dir_input = cx.new(|cx| {
@@ -71,10 +72,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .placeholder("如 text/ 或 image/")
                 .default_value(r.mime_prefix.clone().unwrap_or_default())
         });
-        let app_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("筛选应用或启动方案…"));
-
         self.close_active_drawer(cx);
+        let targets = self.new_targets(r.action, r.target, r.candidates, window, cx);
         self.bump_page_anim();
         self.rule_draft = Some(RuleEditorDraft {
             editing_index,
@@ -90,11 +89,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
             file_count,
             proc_running,
             mime_prefix,
-            app_filter,
-            action: r.action,
+            targets,
             zone_id_enabled: r.zone_id_min.is_some_and(|z| z >= 3),
-            selected_target: r.target.clone(),
-            selected_candidates: r.candidates.clone(),
         });
         name.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -105,29 +101,16 @@ impl<A: ConsoleActions> ConsoleView<A> {
             return div().into_any_element();
         };
         let pal = palette(self.theme);
-        let filter_q = draft.app_filter.read(cx).value().to_string();
-        let filtered_apps: Vec<AppEntry> = if filter_q.trim().is_empty() {
-            self.apps
-                .iter()
-                .filter(|app| !app.hidden)
-                .take(24)
-                .cloned()
-                .collect()
-        } else {
-            let pool: Vec<AppEntry> = self
-                .apps
-                .iter()
-                .filter(|app| !app.hidden)
-                .cloned()
-                .collect();
-            fuzzy_search_apps(&pool, filter_q.trim())
-                .into_iter()
-                .take(24)
-                .map(|m| m.app.clone())
-                .collect()
-        };
-
-        let quick_exts = ["md", "json", "rs", "pdf", "zip", "log", "png"];
+        let quick_exts = [
+            ("folder", "文件夹"),
+            ("md", ".md"),
+            ("json", ".json"),
+            ("rs", ".rs"),
+            ("pdf", ".pdf"),
+            ("zip", ".zip"),
+            ("log", ".log"),
+            ("png", ".png"),
+        ];
 
         div()
             .flex()
@@ -160,154 +143,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .child(div().text_xs().text_color(pal.ink_secondary).child("规则名称 *"))
                             .child(Input::new(&draft.name)),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(div().text_xs().text_color(pal.ink_secondary).child("命中后执行动作"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(6.))
-                                    .children(
-                                        [
-                                            RuleAction::Open,
-                                            RuleAction::FilterPicker,
-                                            RuleAction::PinPicker,
-                                            RuleAction::BlockWarn,
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, act)| {
-                                            let active = draft.action == act;
-                                            let v = view.clone();
-                                            Button::new(("rule-act", i))
-                                                .xsmall()
-                                                .label(action_label(act))
-                                                .when(active, |b| b.primary())
-                                                .on_click(move |_, _, cx| {
-                                                    v.update(cx, |this, cx| {
-                                                        if let Some(d) = this.rule_draft.as_mut() {
-                                                            d.action = act;
-                                                            cx.notify();
-                                                        }
-                                                    });
-                                                })
-                                        }),
-                                    ),
-                            ),
-                    ),
             )
-            // 目标应用选择器（非 BlockWarn 时展示）
-            .when(draft.action != RuleAction::BlockWarn, |el| {
-                let is_single = draft.action == RuleAction::Open;
-                el.child(
-                    div()
-                        .p(px(16.))
-                        .rounded(px(12.))
-                        .bg(pal.surface_bg)
-                        .border_1()
-                        .border_color(pal.border)
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.ink_secondary)
-                                .child(if is_single {
-                                    "目标应用 / 启动方案（单选）*"
-                                } else {
-                                    "候选应用列表（可多选）*"
-                                }),
-                        )
-                        .child(Input::new(&draft.app_filter).prefix(IconName::Search).cleanable(true))
-                        .child(
-                            div()
-                                .max_h(px(156.))
-                                .overflow_y_scrollbar()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .children(filtered_apps.into_iter().enumerate().map(|(i, app)| {
-                                    let target_val = format!("app:{}", app.id);
-                                    let selected = if is_single {
-                                        draft.selected_target.as_deref() == Some(target_val.as_str())
-                                            || draft.selected_target.as_deref() == Some(app.id.as_str())
-                                    } else {
-                                        draft
-                                            .selected_candidates
-                                            .iter()
-                                            .any(|c| c == &target_val || c == &app.id)
-                                    };
-                                    let v = view.clone();
-                                    let tv = target_val.clone();
-                                    div()
-                                        .id(("rule-pick-app", i))
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .rounded(px(7.))
-                                        .cursor_pointer()
-                                        .bg(if selected { pal.accent_bg } else { pal.surface_bg })
-                                        .border_1()
-                                        .border_color(if selected {
-                                            pal.accent_border
-                                        } else {
-                                            pal.border_subtle
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.))
-                                        .on_click(move |_, _, cx| {
-                                            v.update(cx, |this, cx| {
-                                                if let Some(d) = this.rule_draft.as_mut() {
-                                                    if is_single {
-                                                        d.selected_target = Some(tv.clone());
-                                                    } else if let Some(pos) = d
-                                                        .selected_candidates
-                                                        .iter()
-                                                        .position(|c| c == &tv)
-                                                    {
-                                                        d.selected_candidates.remove(pos);
-                                                    } else {
-                                                        d.selected_candidates.push(tv.clone());
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            });
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .min_w_0()
-                                                .child(self.render_app_icon_box(&app.id, &app.name, 22.0, pal))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .truncate()
-                                                        .child(app.name.clone()),
-                                                ),
-                                        )
-                                        .when(selected, |row| {
-                                            row.child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.accent_text)
-                                                    .child("已选"),
-                                            )
-                                        })
-                                })),
-                        ),
-                )
-            })
+            .child(self.render_targets(&draft.targets, view.clone(), cx))
             // 匹配条件卡片
             .child(
                 div()
@@ -337,13 +174,23 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(4.))
-                                    .children(quick_exts.into_iter().enumerate().map(|(i, ext)| {
+                                    .gap(px(6.))
+                                    .pt(px(2.))
+                                    .children(quick_exts.into_iter().enumerate().map(|(i, (ext, label))| {
                                         let exts_ent = draft.exts.clone();
-                                        Button::new(("qext", i))
-                                            .xsmall()
-                                            .ghost()
-                                            .label(format!(".{ext}"))
+                                        div()
+                                            .id(("qext", i))
+                                            .px(px(9.))
+                                            .py(px(4.))
+                                            .rounded(px(7.))
+                                            .bg(pal.subtle_bg)
+                                            .border_1()
+                                            .border_color(pal.border_subtle)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(pal.hover_bg).border_color(pal.border))
+                                            .active(|s| s.opacity(0.8))
+                                            .text_xs()
+                                            .text_color(pal.ink_secondary)
                                             .on_click(move |_, window, cx| {
                                                 exts_ent.update(cx, |s, cx| {
                                                     let cur = s.value().trim().to_string();
@@ -355,6 +202,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                     s.set_value(next, window, cx);
                                                 });
                                             })
+                                            .child(label)
                                     })),
                             ),
                     )
@@ -378,15 +226,48 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     )
                                     .child(
                                         div()
+                                            .p(px(3.))
+                                            .rounded(px(9.))
+                                            .bg(pal.subtle_bg)
+                                            .border_1()
+                                            .border_color(pal.border_subtle)
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.))
+                                            .gap(px(2.))
                                             .child({
                                                 let v = view.clone();
-                                                Button::new("dir-rec-on")
-                                                    .xsmall()
-                                                    .label("包含子目录")
-                                                    .when(draft.dir_recursive, |b| b.primary())
+                                                let active = draft.dir_recursive;
+                                                div()
+                                                    .id("dir-rec-on")
+                                                    .px(px(10.))
+                                                    .py(px(4.))
+                                                    .rounded(px(7.))
+                                                    .cursor_pointer()
+                                                    .bg(if active {
+                                                        pal.surface_bg
+                                                    } else {
+                                                        transparent_black()
+                                                    })
+                                                    .when(active, |el| el.shadow_xs())
+                                                    .hover(|s| {
+                                                        s.bg(if active {
+                                                            pal.surface_bg
+                                                        } else {
+                                                            pal.hover_bg
+                                                        })
+                                                    })
+                                                    .active(|s| s.opacity(0.8))
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if active {
+                                                        pal.ink_primary
+                                                    } else {
+                                                        pal.ink_muted
+                                                    })
                                                     .on_click(move |_, _, cx| {
                                                         v.update(cx, |this, cx| {
                                                             if let Some(d) = this.rule_draft.as_mut() {
@@ -395,13 +276,42 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                             }
                                                         });
                                                     })
+                                                    .child("包含子目录")
                                             })
                                             .child({
                                                 let v = view.clone();
-                                                Button::new("dir-rec-off")
-                                                    .xsmall()
-                                                    .label("仅当前目录")
-                                                    .when(!draft.dir_recursive, |b| b.primary())
+                                                let active = !draft.dir_recursive;
+                                                div()
+                                                    .id("dir-rec-off")
+                                                    .px(px(10.))
+                                                    .py(px(4.))
+                                                    .rounded(px(7.))
+                                                    .cursor_pointer()
+                                                    .bg(if active {
+                                                        pal.surface_bg
+                                                    } else {
+                                                        transparent_black()
+                                                    })
+                                                    .when(active, |el| el.shadow_xs())
+                                                    .hover(|s| {
+                                                        s.bg(if active {
+                                                            pal.surface_bg
+                                                        } else {
+                                                            pal.hover_bg
+                                                        })
+                                                    })
+                                                    .active(|s| s.opacity(0.8))
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if active {
+                                                        pal.ink_primary
+                                                    } else {
+                                                        pal.ink_muted
+                                                    })
                                                     .on_click(move |_, _, cx| {
                                                         v.update(cx, |this, cx| {
                                                             if let Some(d) = this.rule_draft.as_mut() {
@@ -410,6 +320,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                             }
                                                         });
                                                     })
+                                                    .child("仅当前目录")
                                             }),
                                     ),
                             )
@@ -417,13 +328,30 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(div().flex_1().child(Input::new(&draft.dir_input)))
+                                    .gap(px(8.))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&draft.dir_input)))
                                     .child({
                                         let v = view.clone();
                                         let dir_ent = draft.dir_input.clone();
-                                        Button::new("rule-dir-add").xsmall().label("添加").on_click(
-                                            move |_, window, cx| {
+                                        div()
+                                            .id("rule-dir-add")
+                                            .h(px(34.))
+                                            .px(px(12.))
+                                            .rounded(px(8.))
+                                            .bg(pal.surface_bg)
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(pal.hover_bg).border_color(pal.ink_muted))
+                                            .active(|s| s.opacity(0.8))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.ink_primary)
+                                            .on_click(move |_, window, cx| {
                                                 let raw = dir_ent
                                                     .read(cx)
                                                     .value()
@@ -448,14 +376,29 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                 dir_ent.update(cx, |s, cx| {
                                                     s.set_value(String::new(), window, cx);
                                                 });
-                                            },
-                                        )
+                                            })
+                                            .child("添加")
                                     })
                                     .child({
                                         let v = view.clone();
-                                        Button::new("rule-dir-browse")
-                                            .xsmall()
-                                            .label("选择目录")
+                                        div()
+                                            .id("rule-dir-browse")
+                                            .h(px(34.))
+                                            .px(px(12.))
+                                            .rounded(px(8.))
+                                            .bg(pal.surface_bg)
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(pal.hover_bg).border_color(pal.ink_muted))
+                                            .active(|s| s.opacity(0.8))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.ink_primary)
                                             .on_click(move |_, window, cx| {
                                                 let rx = cx.prompt_for_paths(PathPromptOptions {
                                                     files: false,
@@ -497,6 +440,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                     })
                                                     .detach();
                                             })
+                                            .child("选择目录")
                                     }),
                             )
                             .child(if draft.dir_paths.is_empty() {
@@ -684,20 +628,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
             min_size: (!min_size_raw.is_empty()).then_some(min_size_raw),
             file_count,
             mime_prefix: (!mime_raw.is_empty()).then_some(mime_raw),
-            action: draft.action,
-            target: if draft.action == RuleAction::Open {
-                draft.selected_target.clone()
-            } else {
-                None
-            },
-            candidates: if matches!(
-                draft.action,
-                RuleAction::FilterPicker | RuleAction::PinPicker
-            ) {
-                draft.selected_candidates.clone()
-            } else {
-                vec![]
-            },
+            action: draft.targets.action,
+            target: draft.targets.target(),
+            candidates: draft.targets.candidates(),
         };
 
         let res = match draft.editing_index {
@@ -749,10 +682,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .placeholder("可选，逗号分隔，如 utm_source, spm, fbclid")
                 .default_value(r.strip_query_params.join(", "))
         });
-        let app_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索浏览器或目标应用…"));
-
         self.close_active_drawer(cx);
+        let targets = self.new_targets(r.action, r.target, r.candidates, window, cx);
         self.bump_page_anim();
         self.url_rule_draft = Some(UrlRuleEditorDraft {
             editing_index,
@@ -760,10 +691,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
             name: name.clone(),
             host_glob,
             strip_params,
-            app_filter,
-            action: r.action,
-            selected_target: r.target.clone(),
-            selected_candidates: r.candidates.clone(),
+            targets,
         });
         name.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -774,27 +702,6 @@ impl<A: ConsoleActions> ConsoleView<A> {
             return div().into_any_element();
         };
         let pal = palette(self.theme);
-        let filter_q = draft.app_filter.read(cx).value().to_string();
-        let filtered_apps: Vec<AppEntry> = if filter_q.trim().is_empty() {
-            self.apps
-                .iter()
-                .filter(|app| !app.hidden)
-                .take(24)
-                .cloned()
-                .collect()
-        } else {
-            let pool: Vec<AppEntry> = self
-                .apps
-                .iter()
-                .filter(|app| !app.hidden)
-                .cloned()
-                .collect();
-            fuzzy_search_apps(&pool, filter_q.trim())
-                .into_iter()
-                .take(24)
-                .map(|m| m.app.clone())
-                .collect()
-        };
         let strip_ent = draft.strip_params.clone();
 
         div()
@@ -845,10 +752,19 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                             .child("自动剥离追踪参数"),
                                     )
                                     .child(
-                                        Button::new("fill-trackers")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("填入常见追踪参数")
+                                        div()
+                                            .id("fill-trackers")
+                                            .px(px(9.))
+                                            .py(px(4.))
+                                            .rounded(px(7.))
+                                            .bg(pal.subtle_bg)
+                                            .border_1()
+                                            .border_color(pal.border_subtle)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(pal.hover_bg).border_color(pal.border))
+                                            .active(|s| s.opacity(0.8))
+                                            .text_xs()
+                                            .text_color(pal.ink_secondary)
                                             .on_click(move |_, window, cx| {
                                                 strip_ent.update(cx, |s, cx| {
                                                     s.set_value(
@@ -857,86 +773,14 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                         cx,
                                                     );
                                                 });
-                                            }),
+                                            })
+                                            .child("填入常见追踪参数"),
                                     ),
                             )
                             .child(Input::new(&draft.strip_params)),
                     ),
             )
-            .child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(12.))
-                    .bg(pal.surface_bg)
-                    .border_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.ink_secondary)
-                            .child("目标浏览器 / 应用 *"),
-                    )
-                    .child(Input::new(&draft.app_filter).prefix(IconName::Search).cleanable(true))
-                    .child(
-                        div()
-                            .max_h(px(180.))
-                            .overflow_y_scrollbar()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .children(filtered_apps.into_iter().enumerate().map(|(i, app)| {
-                                let tv = format!("app:{}", app.id);
-                                let selected = draft.selected_target.as_deref() == Some(tv.as_str())
-                                    || draft.selected_target.as_deref() == Some(app.id.as_str());
-                                let v = view.clone();
-                                div()
-                                    .id(("url-pick-app", i))
-                                    .px(px(8.))
-                                    .py(px(6.))
-                                    .rounded(px(7.))
-                                    .cursor_pointer()
-                                    .bg(if selected { pal.accent_bg } else { pal.surface_bg })
-                                    .border_1()
-                                    .border_color(if selected {
-                                        pal.accent_border
-                                    } else {
-                                        pal.border_subtle
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .on_click(move |_, _, cx| {
-                                        v.update(cx, |this, cx| {
-                                            if let Some(d) = this.url_rule_draft.as_mut() {
-                                                d.selected_target = Some(tv.clone());
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(self.render_app_icon_box(&app.id, &app.name, 22.0, pal))
-                                            .child(div().text_xs().child(app.name.clone())),
-                                    )
-                                    .when(selected, |row| {
-                                        row.child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(pal.accent_text)
-                                                .child("已选"),
-                                        )
-                                    })
-                            })),
-                    ),
-            )
+            .child(self.render_targets(&draft.targets, view, cx))
             .into_any_element()
     }
 
@@ -949,9 +793,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
             enabled: draft.enabled,
             host_glob: split_csv(&draft.host_glob.read(cx).value()),
             strip_query_params: split_csv(&draft.strip_params.read(cx).value()),
-            action: draft.action,
-            target: draft.selected_target.clone(),
-            candidates: draft.selected_candidates.clone(),
+            action: draft.targets.action,
+            target: draft.targets.target(),
+            candidates: draft.targets.candidates(),
         };
         let res = match draft.editing_index {
             Some(idx) => self.actions.update_url_rule(idx, rule),

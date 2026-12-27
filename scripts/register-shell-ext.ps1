@@ -2,7 +2,7 @@
 .SYNOPSIS
     构建 Pylaios Release 产物并打包、签名、注册 Windows 11 一级现代右键扩展（Sparse MSIX）。
 .DESCRIPTION
-    1. 编译 pylaios.exe、pyl.exe 与 pylaios_shell_ext.dll（Release）。
+    1. 编译 pylaios.exe 与 pylaios_shell_ext.dll（Release）。
     2. 定位 Windows SDK 的 MakeAppx.exe 与 SignTool.exe。
     3. 基于 extensions\shell-ext\AppxManifest.xml 打包 Sparse MSIX 并使用开发自签名证书签名。
     4. 通过 Add-AppxPackage -ExternalLocation 注册到当前用户。
@@ -55,7 +55,7 @@ if (-not $SkipBuild) {
     }
 }
 
-foreach ($bin in @("pylaios.exe", "pyl.exe", "pylaios_shell_ext.dll")) {
+foreach ($bin in @("pylaios.exe", "pylaios_shell_ext.dll")) {
     $p = Join-Path $ReleaseDir $bin
     if (-not (Test-Path $p)) {
         throw "缺少编译产物：$p"

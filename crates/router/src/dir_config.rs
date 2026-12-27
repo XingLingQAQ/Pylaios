@@ -198,8 +198,22 @@ pub fn find_nearest_dir_config(target: &Path) -> Result<Option<DiscoveredDirConf
         if depth >= MAX_ANCESTOR_DEPTH {
             break;
         }
-        if let Some(found) = read_dir_config_in(dir)? {
-            return Ok(Some(found));
+        // 大多数目录并没有 .openwith.toml：先用一次轻量元数据探测快速跳过，
+        // 避免为每个祖先目录重复校验整条路径链（深路径下会产生 O(depth²) 次 syscall）。
+        let candidate = dir.join(DIR_CONFIG_FILENAME);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                if let Some(found) = read_dir_config_in(dir)? {
+                    return Ok(Some(found));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(RouterError::DirConfigIo {
+                    path: candidate.display().to_string(),
+                    detail: err.to_string(),
+                });
+            }
         }
         cur = dir.parent();
         depth += 1;
@@ -298,6 +312,11 @@ target = "app:vscode"
         assert!(status.success(), "创建测试 junction 失败");
 
         let err = read_dir_config_in(&junction).unwrap_err();
+        assert!(matches!(err, RouterError::DirConfigInvalid(_)));
+
+        // find_nearest_dir_config 的快速存在性探测必须仍然拒绝含配置的重解析点目录。
+        let target = junction.join("main.rs");
+        let err = find_nearest_dir_config(&target).unwrap_err();
         assert!(matches!(err, RouterError::DirConfigInvalid(_)));
 
         let _ = fs::remove_dir(&junction);

@@ -1,109 +1,163 @@
-<p align="center">
-  <img src="assets/pylaios-icon.svg" width="112" height="112" alt="Pylaios" />
-</p>
+<div align="center">
 
-<h1 align="center">Pylaios</h1>
+**English** | [简体中文](README.zh-CN.md)
 
-<p align="center">
-  给 Windows 用的现代「打开方式」与本地意图路由器。<br />
-  用 Rust + Slint 写成，启动快、不折腾注册表脏数据、随时可无损退回系统默认。
-</p>
+<br>
 
-## 为什么叫 Pylaios
+<img src="assets/pylaios-icon.svg" alt="Pylaios icon" width="76" height="76">
 
-**Pylaios**（古希腊语 *Πυλαῖος*）是希腊神话中赫尔墨斯作为「门户守望者」的神格称号——既管门，也管引路。
+# Pylaios
 
-这个工具干的就是同一件事：拦在文件和程序之间，把 Windows 那个十几年没怎么变过、连绿色软件都经常扫不到的原生「打开方式」，换成一个好找、好用、还能按规则自动分流的新入口。
+**A fast, native Windows 11 app picker and local intent router built with Rust and GPUI — zero UAC, pure HKCU integration, and instant pre-warmed popup launching.**
 
-## 它能解决什么问题
+[![Release](https://img.shields.io/github/v/release/XingLingQAQ/Pylaios?style=flat-square&color=111827)](https://github.com/XingLingQAQ/Pylaios/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64%20%26%20ARM64)-0078D4?style=flat-square)](https://github.com/XingLingQAQ/Pylaios/releases/latest)
+[![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20GPUI-DEA584?style=flat-square)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
-* **全机应用自动发现**：除了开始菜单和注册表，也会扫 UWP/MSIX、Scoop、Winget、Chocolatey 以及你自定义的便携软件目录，新增或删掉的绿色软件会自动热更新。
-* **毫秒级弹窗与三种视图**：支持 **Swiss White（瑞士白）** 和 **Liquid Glass（液态玻璃）** 两套主题，提供网格、列表、径向轮盘三种挑法；按 `Tab` 可以直接做 8 KiB 轻量速览（自动区分文本编码、二进制与目录内容），不用为了确认文件内容先把重型软件打开。
-* **声明式本地意图路由**：按扩展名、MIME、路径前缀、文件大小、Git 仓库等 8 个维度写规则，直接把文件送到对应程序；按住 `Shift` 打开时会临时跳过自动路由，强制弹窗让你手选。
-* **项目级 `.openwith.toml`**：在代码仓库或工作目录放一份 `.openwith.toml` 就能覆盖全局规则。文件必须先经 `pyl trust` 登记 SHA-256 哈希白名单才生效，同时拒绝符号链接与重解析点，避免克隆陌生仓库时被夹带私货。
-* **零侵入式 Windows 集成**：
-  * Win11 一级现代右键菜单（`IExplorerCommand` + Sparse MSIX 稀疏包，带一键签名注册与卸载脚本）
-  * HKCU 级原生「打开方式」COM 接管与传统右键无损快照，全部留在当前用户空间，不碰 `HKLM`；弹窗底部常驻「原生打开方式」按钮，随时兜底。
-  * 全局托盘与 `Alt+Shift+O` 热键，可直接抓取当前资源管理器活动标签页里选中的文件。
+[Download Latest](https://github.com/XingLingQAQ/Pylaios/releases/latest) · [Key Features](#key-features) · [Download & Install](#download--install) · [CLI Reference](#command-line-reference) · [Architecture](#architecture) · [Build from Source](#build-from-source)
 
-## 环境要求
+</div>
 
-* Windows 10（1903+）或 Windows 11（22H2–24H2+）
-* 从源码构建需要 Rust 工具链（Edition 2024）与 MSVC 构建工具
+## Overview
 
-## 从源码构建
+Pylaios replaces Windows' fragmented "Open with" flow with a single, GPU-accelerated native overlay and a declarative local routing engine. Written in pure Rust (Edition 2024) with **GPUI** and **gpui-kit**, a single `pylaios.exe` bundles the background daemon, pre-warmed popup picker, management console, native installer/uninstaller, and full CLI. Every system integration is scoped strictly to `HKCU` (current user) — no Administrator elevation required, and every change is cleanly reversible.
+
+## Key Features
+
+- **Instant Pre-Warmed Picker**: Resident hidden `picker-host` window wakes up over Named Pipe IPC in milliseconds with native Windows 11 rounded corners (`DWMWCP_ROUND`), `WS_EX_TOOLWINDOW` (no taskbar clutter), click-outside auto-dismiss, and three layouts (**List**, **Grid**, and **8-Sector Radial Wheel**).
+- **Whole-Machine App Discovery**: Indexes Start Menu shortcuts, Registry `App Paths`, Scoop shims, `PATH`, and custom portable folders with Pinyin full/initials fuzzy search, SQLite icon caching, and live filesystem watching.
+- **Declarative File & URL Intent Routing**: Route files by extension, directory prefix, ancestor project marker, file count, size threshold, MIME prefix, NTFS Mark-of-the-Web zone, running process, or active profile. Supports **Silent Open**, **Filter Picker**, **Pin Picker**, and **Safety Guard** actions, plus wildcard URL routing with tracking-parameter stripping.
+- **Project-Level `.openwith.toml`**: Override global rules inside any repository or workspace. Enforces explicit SHA-256 trust binding and rejects symlink / junction traversal.
+- **Zero-UAC Windows Integration**:
+  - Pure `HKCU` COM takeover (`{e44e9428-bdbc-4987-a099-40dc8fd255e7}`) for system "Open with" and unknown extensions, with one-click fallback to native `OpenWith.exe`;
+  - Classic Explorer context menu (files, folders, directory background) and optional Windows 11 top-level modern context menu (`IExplorerCommand` + Sparse MSIX);
+  - Automatic `HKCU` extension association for unconditional file rules while preserving original file-type icons and restoring prior defaults/MRU on rule removal;
+  - Global hotkey (default `Alt+Shift+O`), system tray daemon, and login autostart.
+- **Native GPUI Installer & Portable Mode**: Single-binary self-contained setup wizard (`pylaios-vX.Y.Z-<arch>-setup.exe`) with install, in-place upgrade, silent `/S` deployment, Start Menu shortcut, and clean uninstallation. Place a `.portable` marker file next to `pylaios.exe` to store all config and SQLite data locally.
+
+## Footprint & Performance
+
+| Metric | Pylaios (Release, LTO) |
+| :--- | :---: |
+| Single executable size (`pylaios.exe`, all-in-one) | **~13.7 MB** |
+| Background daemon idle working set | **~1.1 MB** |
+| Pre-warmed `picker-host` idle working set | **~12.7 MB** |
+| Idle CPU usage | **0%** |
+
+## Download & Install
+
+Grab the latest release from [GitHub Releases](https://github.com/XingLingQAQ/Pylaios/releases/latest):
+
+| Package | Architecture | Description |
+| :--- | :---: | :--- |
+| `pylaios-vX.Y.Z-x64-setup.exe` | Windows x64 | Native zero-UAC GPUI installer (install / upgrade / uninstall, Start Menu shortcut, HKCU Uninstall entry) |
+| `pylaios-vX.Y.Z-arm64-setup.exe` | Windows ARM64 | Native zero-UAC GPUI installer for ARM64 Windows |
+| `pylaios-vX.Y.Z-x64.exe` | Windows x64 | Single-file portable executable (add `.portable` next to it for portable data) |
+| `pylaios-vX.Y.Z-arm64.exe` | Windows ARM64 | Single-file portable executable for ARM64 Windows |
+| `pylaios-vX.Y.Z-x64-shell-ext.zip` | Windows x64 | Optional Windows 11 top-level modern context menu DLL & registration scripts |
+| `pylaios-vX.Y.Z-arm64-shell-ext.zip` | Windows ARM64 | Optional Windows 11 top-level modern context menu bundle for ARM64 |
+| `SHA256SUMS.txt` | All | SHA-256 checksums for release verification |
+
+> **System Requirements**: Windows 10 (2004 / Build 19041+) or Windows 11, x64 or ARM64. No WebView2, .NET, or external runtime required.
+
+### Silent Install / Uninstall
 
 ```powershell
-cargo build --release --workspace
+# Silent install to default directory (%LOCALAPPDATA%\Programs\Pylaios)
+.\pylaios-v0.1.0-x64-setup.exe /S
+
+# Custom directory without autostart
+.\pylaios-v0.1.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+
+# Silent uninstall (preserves %APPDATA%\Pylaios unless --purge-data is passed)
+pylaios uninstall --silent
 ```
 
-编译完成后会在 `target\release\` 下生成三个主要产物：
+## Command-Line Reference
 
-| 文件 | 作用 |
-| --- | --- |
-| `pylaios.exe` | 后台常驻守护进程、托盘图标、Picker 弹窗与 6 页管理面板 |
-| `pyl.exe` | 命令行入口（触发弹窗、管理规则、信任目录、系统急救） |
-| `pylaios_shell_ext.dll` | Windows 11 一级现代右键菜单扩展 |
+All commands are built directly into `pylaios.exe`. See [`docs/CLI.md`](docs/CLI.md) for full details.
 
-## 日常怎么用
+| Command | Action |
+| :--- | :--- |
+| `pylaios [console]` | Open the graphical management console (default) |
+| `pylaios daemon` | Start the single-instance background daemon, tray icon, global hotkey & pre-warmed picker host |
+| `pylaios route [--force-picker] [--elevate] -- <files...>` | Evaluate routing rules and open target files (falls back to system default or picker) |
+| `pylaios pick [--elevate] [--filter <id>] [--pin <id>] [-- <files...>]` | Show the app picker overlay directly |
+| `pylaios scan` | Scan all app sources and refresh the SQLite index |
+| `pylaios search <query> [-l <limit>]` | Fuzzy search indexed apps by name or Pinyin |
+| `pylaios open -a <app> [--elevate] -- <files...>` | Open target files with the top matching app |
+| `pylaios theme <light\|dark\|system>` | Switch theme mode and persist to `config.toml` |
+| `pylaios trust [dir]` / `untrust [dir]` / `trusted` | Manage SHA-256 trust entries for project `.openwith.toml` files |
+| `pylaios setup [--silent] [--dir <path>]` | Launch the native installer/updater wizard (or silent install) |
+| `pylaios uninstall [--silent] [--purge-data]` | Launch the native uninstaller wizard (or silent uninstall) |
+| `pylaios ping` / `stop-daemon` | Check daemon status or shut down gracefully |
+| `pylaios repair --restore-com` | Remove `HKCU` COM "Open with" takeover and restore Windows defaults immediately |
+| `pylaios register-menu` / `unregister-menu` | Register or remove classic Explorer context menu entries |
+| `pylaios sha256 <file>` | Print the SHA-256 digest of a file |
 
-```powershell
-# 首次使用扫描全机应用并建立索引
-pyl scan
+## Configuration & Security
 
-# 用中英文或拼音首字母搜索应用
-pyl search vscode
+| Mode | Config File | State Database |
+| :--- | :--- | :--- |
+| Standard | `%APPDATA%\Pylaios\config.toml` | `%LOCALAPPDATA%\Pylaios\state.db` |
+| Portable (`.portable` beside exe) | `<exe_dir>\data\config.toml` | `<exe_dir>\data\state.db` |
 
-# 用指定应用打开文件（支持 --elevate 提权启动）
-pyl open --app vscode .\README.md
+- **Strictly `HKCU`**: Never touches `HKLM`, `System32`, or protected system keys.
+- **Transactional Rollback**: Registry writes snapshot existing values beforehand and roll back on failure; third-party overrides are never silently clobbered.
+- **Verified Project Rules**: `.openwith.toml` files only activate after explicit SHA-256 trust and are invalidated automatically if modified.
 
-# 切换界面主题（极简纯白 / 液态玻璃）
-pyl theme
+## Architecture
 
-# 信任 / 取消信任当前目录的 .openwith.toml
-pyl trust .
-pyl untrust .
-pyl trusted
-
-# 遇到异常时一键恢复系统原生「打开方式」COM 关联
-pyl repair --restore-com
-```
-
-后台管理面板（从托盘图标打开）里可以直接切换主题、增删改查路由规则、管理自定义绿色软件扫描目录，以及开关右键菜单与 HKCU COM 接管。
-
-### 安装 / 卸载 Win11 现代右键菜单
-
-仓库提供了 `scripts/register-shell-ext.ps1` 与 `scripts/unregister-shell-ext.ps1`，负责 Sparse MSIX 打包、本地自签证书注册与完整卸载，按需在 PowerShell 中执行即可；如果不想启用现代右键，只用传统右键、热键 `Alt+Shift+O` 或命令行 `pyl` 也完全不影响核心功能。
-
-## 目录结构
+Pylaios is organized as a modular Cargo workspace:
 
 ```text
-assets/
-  pylaios-icon.svg       主应用矢量图标（瑞士极简风）
-  pylaios-icon-mono.svg  单色托盘与右键菜单矢量图标
 crates/
-  core/                  核心数据模型、配置与安全校验
-  discovery/             多源应用发现、图标提取与目录监听
-  router/                上下文富化、8 维规则引擎与 .openwith.toml 加载
-  executor/              进程启动与参数模板展开
-  ipc/                   Per-User SID 命名管道通信
-  win-bridge/            资源管理器选区抓取、HKCU ProgId / COM 接管与快照回滚
-  ui/                    Slint 双主题 Picker、Quick Peek 与管理面板
-extensions/
-  shell-ext/             Win11 IExplorerCommand 现代右键 DLL 与 Sparse MSIX 清单
+├── core         # Config (TOML with comment-preserving edits), models, categories, storage paths
+├── discovery    # App discovery, Pinyin search index, SQLite state store, icon cache, fs watcher
+├── router       # File & URL rule engine, MIME/content sniff, NTFS zone & trusted .openwith.toml
+├── executor     # Launch plan builder, elevation, multi-file strategy, SHA-256 helper
+├── ipc          # Named Pipe client/server protocol for daemon & pre-warmed picker-host
+├── win-bridge   # HKCU COM OpenWith, ProgId/MRU takeover, autostart, Explorer selection, installer
+└── ui           # GPUI + gpui-kit console, pre-warmed popup picker (3 layouts) & native setup wizard
 bins/
-  daemon/                pylaios.exe（托盘、热键、COM LocalServer32、UI 宿主）
-  cli/                   pyl.exe（命令行工具）
-scripts/
-  register-shell-ext.ps1    一键打包、签名并注册 Win11 现代右键
-  unregister-shell-ext.ps1  一键卸载 Win11 现代右键
+└── daemon       # Single all-in-one entry point (console, daemon, picker-host, setup, CLI)
+extensions/
+└── shell-ext    # Optional Windows 11 IExplorerCommand + Sparse MSIX modern context menu
 ```
 
-## 安全与回滚
+## Build from Source
 
-* 所有系统集成（右键、自启、绿色软件 `ProgId`、原生 `OpenWith` 接管）均写入 `HKCU`，操作前自动做无损快照，关闭开关或卸载时按原样恢复，不会误删第三方已有配置。
-* 如需手动兜底恢复，直接执行 `pyl repair --restore-com`。
+Requires the Rust toolchain (Edition 2024) on Windows with MSVC Build Tools.
 
-## 更多文档
+```powershell
+git clone https://github.com/XingLingQAQ/Pylaios.git
+cd Pylaios
 
-* 架构设计与模块说明见 [`DESIGN.md`](DESIGN.md)。
+# Lint & test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Build Release binary + native installer (dist\Pylaios-Setup.exe)
+.\scripts\build-installer.ps1
+```
+
+Optional Windows 11 modern context menu extension (requires Windows SDK `MakeAppx.exe` & `SignTool.exe`):
+
+```powershell
+.\scripts\register-shell-ext.ps1
+# Uninstall
+.\scripts\unregister-shell-ext.ps1
+```
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md) — process model, crate boundaries, data flow, and security model
+- [Configuration](docs/CONFIGURATION.md) — `config.toml` schema, routing/URL rules, launch profiles, and `.openwith.toml`
+- [CLI Reference](docs/CLI.md) — complete subcommand and flag documentation
+- [Usage Guide](docs/USAGE.md) — picker workflows, system integration toggles, and troubleshooting
+- [Development Guide](docs/DEVELOPMENT.md) — build, test, and contribution conventions
+
+## License
+
+Released under the [MIT License](LICENSE).

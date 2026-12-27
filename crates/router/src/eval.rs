@@ -3,12 +3,16 @@ use pylaios_core::{PylaiosConfig, RuleAction};
 use std::path::Path;
 use thiserror::Error;
 
+pub use pylaios_core::parse_size_threshold;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouterError {
+    #[error("网址格式无效")]
+    InvalidUrl,
+    #[error("规则「{rule_name}」没有有效候选")]
+    EmptyCandidates { rule_name: String },
     #[error("目标文件列表不能为空")]
     EmptyTargets,
-    #[error("规则「{rule_name}」的 min_size 阈值格式无效: `{raw}`")]
-    InvalidSizeThreshold { rule_name: String, raw: String },
     #[error("规则「{rule_name}」的动作是静默直开，但未配置有效的 target")]
     MissingTargetForOpenRule { rule_name: String },
     #[error("规则「{rule_name}」需要评估条件 `{condition}`，但上下文采集失败: {detail}")]
@@ -47,32 +51,6 @@ pub enum RouteDecision {
         zone_id: Option<u32>,
     },
     FallbackPicker,
-}
-
-/// 解析类似 `512B` / `10KB` / `20MB` / `2GiB` 的文件大小阈值（严格无溢出）。
-pub fn parse_size_threshold(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let split_idx = trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    let num_part = &trimmed[..split_idx];
-    let unit_part = trimmed[split_idx..].trim().to_ascii_uppercase();
-    if num_part.is_empty() {
-        return None;
-    }
-    let base: u64 = num_part.parse().ok()?;
-    let multiplier: u64 = match unit_part.as_str() {
-        "" | "B" => 1,
-        "K" | "KB" | "KIB" => 1024,
-        "M" | "MB" | "MIB" => 1024 * 1024,
-        "G" | "GB" | "GIB" => 1024 * 1024 * 1024,
-        "T" | "TB" | "TIB" => 1024u64 * 1024 * 1024 * 1024,
-        _ => return None,
-    };
-    base.checked_mul(multiplier)
 }
 
 /// 按优先级求值全部启用的路由规则。
@@ -121,14 +99,11 @@ pub fn evaluate_rules(
             continue;
         }
 
-        // 4. 最小文件体积
+        // 4. 最小文件体积（阈值格式无效视为该规则不匹配，避免单条坏规则阻断全部路由）
         if let Some(min_size_raw) = &rule.min_size {
-            let threshold = parse_size_threshold(min_size_raw).ok_or_else(|| {
-                RouterError::InvalidSizeThreshold {
-                    rule_name: rule.name.clone(),
-                    raw: min_size_raw.clone(),
-                }
-            })?;
+            let Some(threshold) = parse_size_threshold(min_size_raw) else {
+                continue;
+            };
             if let Some(err) = &ctx.size_error {
                 return Err(RouterError::EnrichmentUnavailable {
                     rule_name: rule.name.clone(),
@@ -202,51 +177,61 @@ pub fn evaluate_rules(
             }
         }
 
-        // 命中规则，根据动作与 Shift 强弹覆盖构造决策
-        return match rule.action {
-            RuleAction::Open => {
-                let target = rule
-                    .target
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| RouterError::MissingTargetForOpenRule {
-                        rule_name: rule.name.clone(),
-                    })?
-                    .to_string();
-
-                if ctx.modifiers.shift {
-                    Ok(RouteDecision::PinPicker {
-                        rule_name: rule.name.clone(),
-                        candidates: vec![target],
-                        forced_by_shift: true,
-                    })
-                } else {
-                    Ok(RouteDecision::SilentOpen {
-                        rule_name: rule.name.clone(),
-                        target,
-                    })
-                }
-            }
-            RuleAction::FilterPicker => Ok(RouteDecision::FilterPicker {
-                rule_name: rule.name.clone(),
-                candidates: rule.candidates.clone(),
-            }),
-            RuleAction::PinPicker => Ok(RouteDecision::PinPicker {
-                rule_name: rule.name.clone(),
-                candidates: rule.candidates.clone(),
-                forced_by_shift: false,
-            }),
-            RuleAction::BlockWarn => Ok(RouteDecision::BlockWarn {
-                rule_name: rule.name.clone(),
-                target: rule.target.clone(),
-                candidates: rule.candidates.clone(),
-                zone_id: ctx.zone_id,
-            }),
-        };
+        return decide(&rule.name, rule.action, rule.target.as_deref(), &rule.candidates, ctx.modifiers.shift, ctx.zone_id);
     }
 
     Ok(RouteDecision::FallbackPicker)
+}
+
+pub(crate) fn decide(
+    name: &str,
+    action: RuleAction,
+    target: Option<&str>,
+    candidates: &[String],
+    shift: bool,
+    zone_id: Option<u32>,
+) -> Result<RouteDecision, RouterError> {
+    let rule_name = name.to_owned();
+    match action {
+        RuleAction::Open => {
+            let target = target
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("category:"))
+                .ok_or_else(|| RouterError::MissingTargetForOpenRule {
+                    rule_name: rule_name.clone(),
+                })?
+                .to_owned();
+            if shift {
+                Ok(RouteDecision::PinPicker {
+                    rule_name,
+                    candidates: vec![target],
+                    forced_by_shift: true,
+                })
+            } else {
+                Ok(RouteDecision::SilentOpen { rule_name, target })
+            }
+        }
+        RuleAction::FilterPicker | RuleAction::PinPicker
+            if candidates.iter().all(|c| c.trim().is_empty()) =>
+        {
+            Err(RouterError::EmptyCandidates { rule_name })
+        }
+        RuleAction::FilterPicker => Ok(RouteDecision::FilterPicker {
+            rule_name,
+            candidates: candidates.to_vec(),
+        }),
+        RuleAction::PinPicker => Ok(RouteDecision::PinPicker {
+            rule_name,
+            candidates: candidates.to_vec(),
+            forced_by_shift: false,
+        }),
+        RuleAction::BlockWarn => Ok(RouteDecision::BlockWarn {
+            rule_name,
+            target: target.map(str::to_owned),
+            candidates: candidates.to_vec(),
+            zone_id,
+        }),
+    }
 }
 
 fn normalize_dir_for_match(raw: &str) -> String {

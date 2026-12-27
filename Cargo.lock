@@ -5869,23 +5869,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
-name = "pylaios-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "pylaios-core",
- "pylaios-discovery",
- "pylaios-executor",
- "pylaios-router",
- "pylaios-win-bridge",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "pylaios-core"
 version = "0.1.0"
 dependencies = [
+ "global-hotkey",
  "serde",
  "thiserror 2.0.21",
  "toml 0.8.23",
@@ -5958,10 +5945,12 @@ version = "0.1.0"
 dependencies = [
  "infer",
  "pylaios-core",
+ "regex",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "url",
  "windows 0.58.0",
 ]
 
@@ -5984,6 +5973,7 @@ dependencies = [
  "pylaios-core",
  "pylaios-discovery",
  "pylaios-router",
+ "raw-window-handle",
  "smallvec",
  "thiserror 2.0.21",
  "windows 0.58.0",

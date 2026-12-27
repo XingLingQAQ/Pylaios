@@ -1,13 +1,21 @@
 pub mod console;
 pub mod peek;
 pub mod picker;
+pub mod setup;
 pub mod theme;
 
 pub use console::{
-    ConsoleActions, ConsoleBgEvent, ConsoleInit, EditAppInput, NewAppInput, run_console_window,
+    ConsoleActions, ConsoleBgEvent, ConsoleInit, EditAppInput, NewAppInput, UpdateAppOutcome,
+    run_console_window,
 };
 pub use peek::{FilePeekInfo, build_file_peek, format_human_size};
-pub use picker::{PickerActions, PickerBgEvent, PickerInit, run_picker_window};
+pub use picker::{
+    PickerActions, PickerBgEvent, PickerHostCommand, PickerInit, run_picker_host_window,
+    run_picker_window,
+};
+pub use setup::{
+    SetupActions, SetupInit, SetupMode, SetupOptions, SetupProgressEvent, run_setup_window,
+};
 pub use theme::{
     apply_pylaios_theme, cached_icons_to_images, format_sha256_short, format_unix_relative,
     load_brand_icon, rgba_to_render_image,
@@ -39,6 +47,12 @@ pub fn evaluate_dry_run(cfg: &PylaiosConfig, raw_path: &str) -> String {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return "请输入文件路径后再执行测试。".to_string();
+    }
+    if pylaios_router::is_web_url(trimmed) {
+        return match pylaios_router::evaluate_url_rules(cfg, trimmed, false) {
+            Ok((decision, _)) => format_decision_summary(&decision, "url"),
+            Err(err) => format!("规则求值无法完成：{err}"),
+        };
     }
     let targets = vec![PathBuf::from(trimmed)];
     let opts = EnrichOptions::from_rules(&cfg.rules);

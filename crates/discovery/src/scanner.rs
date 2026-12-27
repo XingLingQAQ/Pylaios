@@ -1,12 +1,13 @@
+pub(crate) mod filters;
+
 use crate::search::build_pinyin_keys;
-use pylaios_core::{AppEntry, AppSourceKind, DiscoveryConfig};
+use pylaios_core::{AppEntry, AppSourceKind, DiscoveryConfig, now_unix_secs};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tracing::warn;
 
@@ -48,6 +49,7 @@ pub struct SourceScanResult {
 #[derive(Debug)]
 pub struct DiscoveryOutcome {
     pub apps: Vec<AppEntry>,
+    pub(crate) secondary_ids: HashSet<String>,
     pub succeeded_sources: Vec<AppSourceKind>,
     pub partial_sources: Vec<AppSourceKind>,
     pub failed_sources: Vec<(AppSourceKind, ScanError)>,
@@ -104,13 +106,6 @@ pub fn normalize_path_key_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 fn compile_ignore_regexes(patterns: &[String]) -> Result<Vec<Regex>, ScanError> {
     patterns
         .iter()
@@ -127,7 +122,7 @@ fn is_ignored_executable(path: &Path, ignore: &[Regex]) -> bool {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return true;
     };
-    ignore.iter().any(|re| re.is_match(file_name))
+    ignore.iter().any(|re| re.is_match(file_name)) || filters::is_noise(path)
 }
 
 fn is_exe(path: &Path) -> bool {
@@ -168,7 +163,7 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
 }
 
 fn build_entry(
-    name: String,
+    mut name: String,
     exec_path: PathBuf,
     source: AppSourceKind,
     default_args: Vec<String>,
@@ -176,6 +171,28 @@ fn build_entry(
     icon_location: Option<String>,
     now: i64,
 ) -> AppEntry {
+    let mut aliases = Vec::new();
+    let mut initial_category = pylaios_core::category::OTHER.to_string();
+
+    if source != AppSourceKind::Manual
+        && let Some(rule) = pylaios_core::category::lookup_known_app(&name, &exec_path)
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(rule.canonical_name.to_ascii_lowercase());
+        let orig_trimmed = name.trim();
+        if !orig_trimmed.is_empty() && seen.insert(orig_trimmed.to_ascii_lowercase()) {
+            aliases.push(orig_trimmed.to_string());
+        }
+        for alias in rule.aliases {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                aliases.push(trimmed.to_string());
+            }
+        }
+        name = rule.canonical_name.to_string();
+        initial_category = rule.category.to_string();
+    }
+
     let (pinyin_full, pinyin_abbr) = build_pinyin_keys(&name);
     let id = compute_app_id(&exec_path, &default_args);
     AppEntry {
@@ -189,8 +206,10 @@ fn build_entry(
         default_args,
         working_dir,
         icon_location,
-        aliases: Vec::new(),
+        aliases,
         hidden: false,
+        category: initial_category,
+        category_manual: false,
         updated_at: now,
     }
 }
@@ -270,10 +289,26 @@ pub fn discover_all(config: &DiscoveryConfig) -> Result<DiscoveryOutcome, ScanEr
         .collect();
 
     let mut apps: Vec<AppEntry> = dedup_apps_by_exec_path(merged.into_values().collect());
+    let primary = filters::Entrypoints::index(&mut apps);
+    let shared_roots: HashSet<_> = config
+        .custom_dirs
+        .iter()
+        .map(|d| normalize_path_key_bytes(&d.path))
+        .collect();
+    let mut secondary_ids = HashSet::new();
+    apps.retain(|app| {
+        if primary.secondary(app, &shared_roots) {
+            secondary_ids.insert(app.id.clone());
+            false
+        } else {
+            true
+        }
+    });
     apps.sort_by_key(|a| a.name.to_lowercase());
 
     Ok(DiscoveryOutcome {
         apps,
+        secondary_ids,
         succeeded_sources,
         partial_sources,
         failed_sources,
@@ -283,7 +318,9 @@ pub fn discover_all(config: &DiscoveryConfig) -> Result<DiscoveryOutcome, ScanEr
 /// 过滤 Windows 快捷方式中仅用于遥测或默认目录、不影响文件打开的无害参数。
 fn is_benign_shortcut_arg(arg: &str) -> bool {
     let lower = arg.trim().to_ascii_lowercase();
-    lower.starts_with("--source-shortcut-location=") || lower == "--cd-to-home"
+    lower.starts_with("--source-shortcut-location=")
+        || lower == "--cd-to-home"
+        || lower.starts_with("/prefetch:")
 }
 
 fn strip_benign_shortcut_args(args: Vec<String>) -> Vec<String> {
@@ -356,8 +393,70 @@ fn merge_app_entries(a: AppEntry, b: AppEntry) -> AppEntry {
     winner
 }
 
+/// 判断两个应用条目是否为同一安装目录下的嵌套壳/内核可执行文件重复项
+///（例如 `DoubaoWork\Application\DoubaoWork.exe` 与 `DoubaoWork\Application\app\DoubaoWork.exe`）。
+fn is_nested_same_app(a: &AppEntry, b: &AppEntry) -> bool {
+    if a.source == AppSourceKind::Manual || b.source == AppSourceKind::Manual {
+        return false;
+    }
+    if a.default_args != b.default_args {
+        return false;
+    }
+    let Some(file_a) = a.exec_path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(file_b) = b.exec_path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !file_a.eq_ignore_ascii_case(file_b) {
+        return false;
+    }
+    let (Some(dir_a), Some(dir_b)) = (a.exec_path.parent(), b.exec_path.parent()) else {
+        return false;
+    };
+    let comps_a: Vec<String> = dir_a
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let comps_b: Vec<String> = dir_b
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let (shorter, longer) = if comps_a.len() <= comps_b.len() {
+        (&comps_a, &comps_b)
+    } else {
+        (&comps_b, &comps_a)
+    };
+    let depth_diff = longer.len().saturating_sub(shorter.len());
+    if !(1..=2).contains(&depth_diff) || !longer.starts_with(shorter) {
+        return false;
+    }
+    let Some(ancestor_leaf) = shorter.last().map(String::as_str) else {
+        return false;
+    };
+    !matches!(
+        ancestor_leaf,
+        "windows"
+            | "system32"
+            | "syswow64"
+            | "program files"
+            | "program files (x86)"
+            | "programs"
+            | "local"
+            | "roaming"
+            | "appdata"
+            | "users"
+            | "apps"
+            | "tools"
+            | "bin"
+            | "shims"
+            | "windowsapps"
+    )
+}
+
 /// 按规范化 `exec_path` 合并重复应用条目：
 /// - 同一可执行文件且清洗无害快捷方式参数后均无独立业务参数的条目（如 StartMenu `Google Chrome` 与 Registry `chrome`）自动合并；
+/// - 同一应用安装目录下嵌套子目录的同名主程序（如 `Application\DoubaoWork.exe` 与 `Application\app\DoubaoWork.exe`）自动合并；
 /// - 保留更友好的显示名与图标，将被合并名称写入 `aliases`；
 /// - 均带实质性不同命令参数的快捷方式（如不同 PowerShell 脚本入口）仍保留独立条目。
 pub fn dedup_apps_by_exec_path(apps: Vec<AppEntry>) -> Vec<AppEntry> {
@@ -378,7 +477,18 @@ pub fn dedup_apps_by_exec_path(apps: Vec<AppEntry>) -> Vec<AppEntry> {
             }
         }
     }
-    buckets.into_values().collect()
+
+    // 第二轮：合并同一应用安装目录内嵌套子目录的同名主程序（优先保留 StartMenu 顶层入口与图标）
+    let mut deduped: Vec<AppEntry> = Vec::with_capacity(buckets.len());
+    for app in buckets.into_values() {
+        if let Some(pos) = deduped.iter().position(|existing| is_nested_same_app(existing, &app)) {
+            let existing = deduped.swap_remove(pos);
+            deduped.push(merge_app_entries(existing, app));
+        } else {
+            deduped.push(app);
+        }
+    }
+    deduped
 }
 
 /// 环境变量 `PATH` 目录扫描器（非递归扫描 PATH 中每个目录的 `.exe` 可执行文件）。
@@ -413,7 +523,11 @@ impl AppSource for PathEnvSource {
             let entries = match fs::read_dir(&dir) {
                 Ok(e) => e,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(source) => return Err(ScanError::Io { path: dir, source }),
+                Err(err) => {
+                    warn!("跳过无法读取的 PATH 目录 ({}): {err}", dir.display());
+                    complete = false;
+                    continue;
+                }
             };
             for entry_res in entries {
                 if results.len() >= MAX_SCAN_FILES {
@@ -431,10 +545,7 @@ impl AppSource for PathEnvSource {
                         continue;
                     }
                 };
-                let path = entry.path();
-                if !is_exe(&path) || is_ignored_executable(&path, &self.ignore) {
-                    continue;
-                }
+                let Some((path, args)) = auto_target(entry.path(), &self.ignore) else { continue };
                 match check_target_file(&path) {
                     TargetCheck::ValidFile => {}
                     TargetCheck::MissingOrNotFile => continue,
@@ -456,7 +567,7 @@ impl AppSource for PathEnvSource {
                     name,
                     path,
                     AppSourceKind::PathEnv,
-                    Vec::new(),
+                    args,
                     working_dir,
                     None,
                     now,
@@ -517,10 +628,21 @@ fn walk_custom_dir(
         *complete = false;
         return Ok(());
     }
-    let entries = fs::read_dir(dir).map_err(|source| ScanError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        // 仅来源根目录不可用时返回错误；子目录读取失败降级为“不完整扫描”，不丢弃其他子目录已发现条目。
+        Err(source) if depth == 0 => {
+            return Err(ScanError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+        Err(err) => {
+            warn!("读取子目录失败，已跳过 ({}): {err}", dir.display());
+            *complete = false;
+            return Ok(());
+        }
+    };
     for entry_res in entries {
         if out.len() >= MAX_SCAN_FILES {
             *complete = false;
@@ -561,9 +683,8 @@ fn walk_custom_dir(
             }
             continue;
         }
-        if !meta.is_file() || !is_exe(&path) || is_ignored_executable(&path, ignore) {
-            continue;
-        }
+        if !meta.is_file() { continue; }
+        let Some((path, args)) = auto_target(path, ignore) else { continue };
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -576,7 +697,7 @@ fn walk_custom_dir(
             name,
             path,
             AppSourceKind::CustomDir,
-            Vec::new(),
+            args,
             working_dir,
             None,
             now,
@@ -646,7 +767,7 @@ impl AppSource for ScoopSource {
             {
                 continue;
             }
-            let content = match fs::read_to_string(&path) {
+            let content = match read_shim(&path) {
                 Ok(c) => c,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) => {
@@ -703,11 +824,50 @@ impl AppSource for ScoopSource {
     }
 }
 
+fn read_shim(path: &Path) -> std::io::Result<String> {
+    let data = fs::read(path)?;
+    if let Some(bytes) = data.strip_prefix(&[0xff, 0xfe]) {
+        let (units, tail) = bytes.as_chunks::<2>();
+        if !tail.is_empty() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        return String::from_utf16(
+            &units
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| ErrorKind::InvalidData.into());
+    }
+    String::from_utf8(data).map_err(|_| ErrorKind::InvalidData.into())
+}
+
+/// PATH, shortcuts and custom folders can point to the wrapper rather than the app.
+pub(crate) fn shim_target(path: &Path) -> Option<(PathBuf, Vec<String>)> {
+    if !path.parent()?.file_name()?.eq_ignore_ascii_case("shims") {
+        return None;
+    }
+    let raw = read_shim(&path.with_extension("shim")).ok()?;
+    parse_scoop_shim(&raw).ok()?
+}
+
+fn auto_target(path: PathBuf, ignore: &[Regex]) -> Option<(PathBuf, Vec<String>)> {
+    if !is_exe(&path) {
+        return None;
+    }
+    let (target, args) = match shim_target(&path) {
+        Some((target, args)) if is_exe(&target) && target.is_file() => (target, args),
+        Some(_) => return None,
+        None => (path, Vec::new()),
+    };
+    (!is_ignored_executable(&target, ignore)).then_some((target, args))
+}
+
 pub fn parse_scoop_shim(content: &str) -> Result<Option<(PathBuf, Vec<String>)>, ScanError> {
     let mut path_val: Option<PathBuf> = None;
     let mut args_val: Vec<String> = Vec::new();
 
-    for line in content.lines() {
+    for line in content.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if let Some((k, v)) = line.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
@@ -819,11 +979,10 @@ fn collect_lnk_files(
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(ScanError::Io {
-                path: dir.to_path_buf(),
-                source,
-            });
+        Err(err) => {
+            warn!("读取开始菜单目录失败，已跳过 ({}): {err}", dir.display());
+            *complete = false;
+            return Ok(());
         }
     };
     for entry_res in entries {
@@ -947,17 +1106,14 @@ fn resolve_lnk_batch(
         let Ok(shell_link) = (unsafe {
             CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
         }) else {
-            complete = false;
             continue;
         };
         let Ok(persist) = shell_link.cast::<IPersistFile>() else {
-            complete = false;
             continue;
         };
         let wide_lnk = HSTRING::from(lnk.as_os_str());
         if unsafe { persist.Load(&wide_lnk, STGM_READ) }.is_err() {
-            warn!("加载快捷方式失败: {}", lnk.display());
-            complete = false;
+            warn!("加载快捷方式失败，已跳过: {}", lnk.display());
             continue;
         }
 
@@ -973,21 +1129,22 @@ fn resolve_lnk_batch(
             ShellLinkQuery::Value(units) => units,
             ShellLinkQuery::Empty => continue,
             ShellLinkQuery::Failed(hr) => {
-                warn!("读取快捷方式目标路径失败 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
-                complete = false;
+                warn!("读取快捷方式目标路径失败，已跳过 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
                 continue;
             }
             ShellLinkQuery::Truncated => {
                 warn!("快捷方式目标路径超过 32768 字符上限，已跳过: {}", lnk.display());
-                complete = false;
                 continue;
             }
         };
 
+        let target_units = if target_units.contains(&(b'%' as u16)) {
+            expand_env_strings_wide(&target_units).unwrap_or(target_units)
+        } else {
+            target_units
+        };
         let target = PathBuf::from(OsString::from_wide(&target_units));
-        if !is_exe(&target) || is_ignored_executable(&target, ignore) {
-            continue;
-        }
+        let Some((target, mut shim_args)) = auto_target(target, ignore) else { continue };
         match check_target_file(&target) {
             TargetCheck::ValidFile => {}
             TargetCheck::MissingOrNotFile => continue,
@@ -1010,26 +1167,22 @@ fn resolve_lnk_batch(
                     Ok(v) => v,
                     Err(_) => {
                         warn!("解析快捷方式参数失败，已跳过: {}", lnk.display());
-                        complete = false;
                         continue;
                     }
                 },
                 Err(_) => {
                     warn!("快捷方式参数包含非有效 UTF-16 字符，已跳过: {}", lnk.display());
-                    complete = false;
                     continue;
                 }
             },
             ShellLinkQuery::Empty => Vec::new(),
             ShellLinkQuery::Failed(hr) => {
-                warn!("读取快捷方式参数失败 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
-                complete = false;
-                continue;
+                warn!("读取快捷方式参数失败，已忽略 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
+                Vec::new()
             }
             ShellLinkQuery::Truncated => {
-                warn!("快捷方式参数超过 32768 字符上限，已跳过: {}", lnk.display());
-                complete = false;
-                continue;
+                warn!("快捷方式参数超过 32768 字符上限，已忽略: {}", lnk.display());
+                Vec::new()
             }
         };
 
@@ -1043,14 +1196,12 @@ fn resolve_lnk_batch(
             ShellLinkQuery::Value(units) => Some(PathBuf::from(OsString::from_wide(&units))),
             ShellLinkQuery::Empty => target.parent().map(Path::to_path_buf),
             ShellLinkQuery::Failed(hr) => {
-                warn!("读取快捷方式工作目录失败 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
-                complete = false;
-                continue;
+                warn!("读取快捷方式工作目录失败，回退目标父目录 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
+                target.parent().map(Path::to_path_buf)
             }
             ShellLinkQuery::Truncated => {
-                warn!("快捷方式工作目录超过 32768 字符上限，已跳过: {}", lnk.display());
-                complete = false;
-                continue;
+                warn!("快捷方式工作目录超过 32768 字符上限，回退目标父目录: {}", lnk.display());
+                target.parent().map(Path::to_path_buf)
             }
         };
 
@@ -1066,21 +1217,18 @@ fn resolve_lnk_batch(
             ShellLinkQuery::Value(units) => match String::from_utf16(&units) {
                 Ok(raw) => Some(format!("{raw},{icon_idx}")),
                 Err(_) => {
-                    warn!("快捷方式图标路径包含非有效 UTF-16 字符，已跳过: {}", lnk.display());
-                    complete = false;
-                    continue;
+                    warn!("快捷方式图标路径包含非有效 UTF-16 字符，已忽略: {}", lnk.display());
+                    None
                 }
             },
             ShellLinkQuery::Empty => None,
             ShellLinkQuery::Failed(hr) => {
-                warn!("读取快捷方式图标路径失败 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
-                complete = false;
-                continue;
+                warn!("读取快捷方式图标路径失败，已忽略 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
+                None
             }
             ShellLinkQuery::Truncated => {
-                warn!("快捷方式图标路径超过 32768 字符上限，已跳过: {}", lnk.display());
-                complete = false;
-                continue;
+                warn!("快捷方式图标路径超过 32768 字符上限，已忽略: {}", lnk.display());
+                None
             }
         };
 
@@ -1092,12 +1240,12 @@ fn resolve_lnk_batch(
             continue;
         }
 
-        let args = strip_benign_shortcut_args(args);
+        shim_args.extend(strip_benign_shortcut_args(args));
         out.push(build_entry(
             name,
             target,
             AppSourceKind::StartMenu,
-            args,
+            shim_args,
             working_dir,
             icon_location,
             now,
@@ -1182,10 +1330,12 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
             continue;
         }
         if status != ERROR_SUCCESS {
-            return Err(ScanError::RegistryOpen {
-                hive: hive_name,
-                code: status.0,
-            });
+            warn!(
+                "打开注册表 App Paths 失败，跳过 {hive_name} (code={})",
+                status.0
+            );
+            complete = false;
+            continue;
         }
 
         let mut index = 0u32;
@@ -1215,6 +1365,12 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
             index += 1;
 
             let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            // 跳过 Windows 历史兼容别名（如 mplayer2.exe -> wmplayer.exe），避免重复条目
+            if sub_name.eq_ignore_ascii_case("mplayer2.exe")
+                || sub_name.eq_ignore_ascii_case("mplayer2")
+            {
+                continue;
+            }
             let sub_h = HSTRING::from(&sub_name);
             let mut app_key = HKEY::default();
             let open_sub = unsafe { RegOpenKeyExW(hkey, &sub_h, 0, KEY_READ, &mut app_key) };
@@ -1322,9 +1478,7 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
                 continue;
             }
             let exec_path = PathBuf::from(OsString::from_wide(cleaned_units));
-            if !is_exe(&exec_path) || is_ignored_executable(&exec_path, ignore) {
-                continue;
-            }
+            let Some((exec_path, args)) = auto_target(exec_path, ignore) else { continue };
             match check_target_file(&exec_path) {
                 TargetCheck::ValidFile => {}
                 TargetCheck::MissingOrNotFile => continue,
@@ -1345,7 +1499,7 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
                 display_name,
                 exec_path,
                 AppSourceKind::Registry,
-                Vec::new(),
+                args,
                 working_dir,
                 None,
                 now,
@@ -1426,6 +1580,7 @@ fn expand_env_strings_wide(input: &[u16]) -> Option<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn parses_windows_args_with_empty_quotes_and_escapes() {
@@ -1511,8 +1666,75 @@ mod tests {
         let res = src.discover(123).unwrap();
         assert!(res.complete);
         assert_eq!(res.entries.len(), 1);
-        assert_eq!(res.entries[0].name, "zed");
+        assert_eq!(res.entries[0].name, "Zed");
+        assert_eq!(res.entries[0].category, pylaios_core::category::CODE);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_entry_normalizes_wt_and_dedups_prefetch_arg() {
+        let wt = build_entry(
+            "wt".into(),
+            PathBuf::from(r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\wt.exe"),
+            AppSourceKind::PathEnv,
+            vec![],
+            None,
+            None,
+            100,
+        );
+        assert_eq!(wt.name, "Windows Terminal");
+        assert_eq!(wt.category, pylaios_core::category::CODE);
+        assert!(wt.aliases.iter().any(|a| a.eq_ignore_ascii_case("wt")));
+        assert!(wt.aliases.iter().any(|a| a == "终端"));
+
+        let wmp_shortcut = build_entry(
+            "Windows Media Player Legacy".into(),
+            PathBuf::from(r"C:\Program Files (x86)\Windows Media Player\wmplayer.exe"),
+            AppSourceKind::StartMenu,
+            vec!["/prefetch:1".into()],
+            None,
+            None,
+            100,
+        );
+        let wmp_reg = build_entry(
+            "wmplayer".into(),
+            PathBuf::from(r"C:\Program Files (x86)\Windows Media Player\wmplayer.exe"),
+            AppSourceKind::Registry,
+            vec![],
+            None,
+            None,
+            100,
+        );
+        let deduped = dedup_apps_by_exec_path(vec![wmp_shortcut, wmp_reg]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].name, "Windows Media Player");
+        assert!(deduped[0].default_args.is_empty());
+
+        let doubao_launcher = build_entry(
+            "豆包工作".into(),
+            PathBuf::from(r"C:\Users\demo\AppData\Local\DoubaoWork\Application\DoubaoWork.exe"),
+            AppSourceKind::StartMenu,
+            vec![],
+            None,
+            Some(r"C:\Users\demo\AppData\Local\DoubaoWork\Application\icon.ico,0".into()),
+            100,
+        );
+        let doubao_inner = build_entry(
+            "DoubaoWork".into(),
+            PathBuf::from(r"C:\Users\demo\AppData\Local\DoubaoWork\Application\app\DoubaoWork.exe"),
+            AppSourceKind::Registry,
+            vec![],
+            None,
+            None,
+            100,
+        );
+        let doubao_deduped = dedup_apps_by_exec_path(vec![doubao_inner, doubao_launcher]);
+        assert_eq!(doubao_deduped.len(), 1);
+        assert_eq!(
+            doubao_deduped[0].exec_path,
+            PathBuf::from(r"C:\Users\demo\AppData\Local\DoubaoWork\Application\DoubaoWork.exe")
+        );
+        assert!(doubao_deduped[0].icon_location.is_some());
     }
 }

@@ -78,6 +78,15 @@ pub fn build_launch_plans(
         }
         _ => vec!["{paths}".to_string()],
     };
+    // 无目标启动（后台“立即启动/测试方案”）时过滤含路径占位符的参数，避免把 `{path}` 字面量传给进程。
+    let raw_templates: Vec<String> = if targets.is_empty() {
+        raw_templates
+            .into_iter()
+            .filter(|tpl| !pylaios_core::template_uses_targets(tpl))
+            .collect()
+    } else {
+        raw_templates
+    };
 
     let build_one = |arg_targets: &[PathBuf], context_targets: &[PathBuf]| -> Result<LaunchPlan, ExecError> {
         let primary_ctx = context_targets.first().map(PathBuf::as_path);
@@ -384,6 +393,8 @@ mod tests {
             icon_location: None,
             aliases: vec![],
             hidden: false,
+            category: "其他".into(),
+            category_manual: false,
             updated_at: 0,
         }
     }
@@ -396,6 +407,23 @@ mod tests {
             r#"say "hi""#.to_string(),
         ]);
         assert_eq!(joined, r#"-r "D:\My Projects\Pylaios\\" "say \"hi\"""#);
+    }
+
+    #[test]
+    fn no_target_launch_drops_path_placeholder_args() {
+        let app = sample_app();
+        let profile = LaunchProfile {
+            app_id: "app:test".into(),
+            label: "Dev".into(),
+            args: vec!["--dev".into(), "{path}".into(), "--fixed".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            elevate: false,
+            multi_file: MultiFileStrategy::Merge,
+        };
+        let plans = build_launch_plans(&app, Some(&profile), &[], false).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].args, vec!["--dev", "--fixed"]);
     }
 
     #[test]

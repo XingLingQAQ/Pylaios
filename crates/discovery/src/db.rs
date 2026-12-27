@@ -1,11 +1,13 @@
-use pylaios_core::{AppEntry, AppSourceKind};
-use rusqlite::{Connection, params};
+use crate::scanner::{DiscoveryOutcome, filters};
+use pylaios_core::category::{self, CategoryChange};
+use pylaios_core::{AppEntry, AppSourceKind, PylaiosConfig};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 
-const CURRENT_SCHEMA_VERSION: i32 = 3;
+const CURRENT_SCHEMA_VERSION: i32 = 5;
 const LOSSLESS_U16_PREFIX: &str = "\0u16:";
 pub const MAX_HISTORY_QUERY_LIMIT: usize = 10_000;
 
@@ -22,6 +24,38 @@ pub struct IconLoadOutcome {
     pub warnings: Vec<String>,
 }
 
+/// 校验并解码 `icon_cache` 行，避免批量读取与单条读取出现两套不一致的损坏检测逻辑。
+fn decode_cached_icon_row(
+    width_i: i64,
+    height_i: i64,
+    rgba: Vec<u8>,
+) -> Result<CachedIcon, StoreError> {
+    let (Ok(width), Ok(height)) = (u32::try_from(width_i), u32::try_from(height_i)) else {
+        return Err(StoreError::InvalidArgument(format!(
+            "图标缓存行包含非法宽高 ({width_i}x{height_i})"
+        )));
+    };
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4));
+    if width == 0
+        || height == 0
+        || width > crate::icon::MAX_ICON_DIMENSION
+        || height > crate::icon::MAX_ICON_DIMENSION
+        || expected != Some(rgba.len())
+    {
+        return Err(StoreError::InvalidArgument(format!(
+            "图标缓存行尺寸越界或字节长度损坏 ({width}x{height}, {} bytes)",
+            rgba.len()
+        )));
+    }
+    Ok(CachedIcon {
+        width,
+        height,
+        rgba,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedDirConfig {
     pub dir_path: PathBuf,
@@ -31,6 +65,8 @@ pub struct TrustedDirConfig {
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error(transparent)]
+    Config(#[from] pylaios_core::ConfigError),
     #[error("SQLite 操作失败: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("JSON 序列化或反序列化失败: {0}")]
@@ -68,10 +104,16 @@ impl StateStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        // journal_mode 是持久化在数据库头中的设置，已启用 WAL 时不再重复执行写权限 PRAGMA，减少多进程打开时的锁竞争。
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        }
+        // WAL + NORMAL 在保持应用崩溃不损坏数据库的前提下，避免每次提交都强制 fsync，显著降低历史/图标缓存写入延迟。
         conn.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
             ",
         )?;
 
@@ -83,7 +125,7 @@ impl StateStore {
             });
         }
         if version < CURRENT_SCHEMA_VERSION {
-            migrate_to_latest(&mut conn, version)?;
+            migrate_to_latest(&mut conn)?;
         }
 
         Ok(Self { conn })
@@ -97,37 +139,67 @@ impl StateStore {
         Ok(apps.len())
     }
 
-    /// 在单个事务内同步应用索引：UPSERT 本次发现的全部应用，
-    /// 并仅清理 `succeeded_sources` 中已不存在于本次结果的陈旧记录，
-    /// 同时保留未扫描或扫描失败来源的条目，以及用户的 `hidden` 与 `aliases`。
+    /// 同步应用索引（无外部配置的调用方）。生产扫描使用 `reconcile_scan` 保护规则和方案引用。
+    /// 对不完整来源只清理已确认为噪音的旧条目。
     pub fn reconcile_apps(
         &mut self,
         apps: &[AppEntry],
         succeeded_sources: &[AppSourceKind],
     ) -> Result<ReconcileReport, StoreError> {
+        self.reconcile(
+            apps,
+            succeeded_sources,
+            &HashSet::new(),
+            &PylaiosConfig::default(),
+        )
+    }
+
+    pub fn reconcile_scan(
+        &mut self,
+        outcome: &DiscoveryOutcome,
+        cfg: &PylaiosConfig,
+    ) -> Result<ReconcileReport, StoreError> {
+        self.reconcile(
+            &outcome.apps,
+            &outcome.succeeded_sources,
+            &outcome.secondary_ids,
+            cfg,
+        )
+    }
+
+    fn reconcile(
+        &mut self,
+        apps: &[AppEntry],
+        succeeded_sources: &[AppSourceKind],
+        secondary_ids: &HashSet<String>,
+        cfg: &PylaiosConfig,
+    ) -> Result<ReconcileReport, StoreError> {
+        let new_ids: HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+        // Missing rows from incomplete sources are not stale. Only positive evidence
+        // of a rejected executable permits cleanup there, never a read error.
+        let stale_ids: Vec<_> = self
+            .list_apps(true)?
+            .into_iter()
+            .filter(|old| {
+                old.source != AppSourceKind::Manual
+                    && !new_ids.contains(old.id.as_str())
+                    && !referenced(cfg, old)
+                    && (succeeded_sources.contains(&old.source)
+                        || secondary_ids.contains(&old.id)
+                        || filters::is_noise(
+                            crate::scanner::shim_target(&old.exec_path)
+                                .as_ref()
+                                .map_or(&old.exec_path, |(p, _)| p),
+                        ))
+            })
+            .map(|old| old.id)
+            .collect();
         let tx = self.conn.transaction()?;
         upsert_in_tx(&tx, apps)?;
 
-        let new_ids: HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
-        let unique_sources: HashSet<AppSourceKind> = succeeded_sources.iter().copied().collect();
-
-        let mut stale_ids = Vec::new();
-        {
-            let mut select_stmt = tx.prepare("SELECT id FROM apps WHERE source = ?1")?;
-            for src in &unique_sources {
-                let rows = select_stmt.query_map([src.as_str()], |row| row.get::<_, String>(0))?;
-                for row in rows {
-                    let id = row?;
-                    if !new_ids.contains(id.as_str()) {
-                        stale_ids.push(id);
-                    }
-                }
-            }
-        }
-
         let mut removed = 0usize;
         if !stale_ids.is_empty() {
-            let mut delete_stmt = tx.prepare("DELETE FROM apps WHERE id = ?1")?;
+            let mut delete_stmt = tx.prepare("DELETE FROM apps WHERE id = ?1 AND source <> 'manual'")?;
             for id in &stale_ids {
                 removed += delete_stmt.execute([id.as_str()])?;
             }
@@ -141,14 +213,8 @@ impl StateStore {
     }
 
     pub fn list_apps(&self, include_hidden: bool) -> Result<Vec<AppEntry>, StoreError> {
-        let sql = if include_hidden {
-            "SELECT id, name, pinyin_full, pinyin_abbr, exec_path, aumid, source, default_args, working_dir, icon_location, aliases, hidden, updated_at FROM apps ORDER BY name COLLATE NOCASE"
-        } else {
-            "SELECT id, name, pinyin_full, pinyin_abbr, exec_path, aumid, source, default_args, working_dir, icon_location, aliases, hidden, updated_at FROM apps WHERE hidden = 0 ORDER BY name COLLATE NOCASE"
-        };
-
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
+        let mut stmt = self.conn.prepare("SELECT id, name, pinyin_full, pinyin_abbr, exec_path, aumid, source, default_args, working_dir, icon_location, aliases, hidden, updated_at, category, category_manual FROM apps WHERE ?1 OR hidden = 0 ORDER BY name COLLATE NOCASE")?;
+        let rows = stmt.query_map([include_hidden], |row| {
             let source_raw: String = row.get(6)?;
             let default_args_raw: String = row.get(7)?;
             let working_dir_raw: Option<String> = row.get(8)?;
@@ -169,6 +235,8 @@ impl StateStore {
                 aliases_raw,
                 hidden_int != 0,
                 row.get::<_, i64>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, bool>(14)?,
             ))
         })?;
 
@@ -188,6 +256,8 @@ impl StateStore {
                 aliases_raw,
                 hidden,
                 updated_at,
+                category,
+                category_manual,
             ) = item?;
 
             let source = AppSourceKind::from_db_str(&source_raw)
@@ -213,10 +283,52 @@ impl StateStore {
                 icon_location,
                 aliases,
                 hidden,
+                category: category::normalize_category(&category),
+                category_manual,
                 updated_at,
             });
         }
         Ok(apps)
+    }
+
+    /// Stage the SQLite updates first: invalid changes or config write failures
+    /// roll back the whole subtree, including hidden and manually added apps.
+    pub fn change_category(
+        &mut self,
+        config_file: &Path,
+        change: &CategoryChange,
+    ) -> Result<PylaiosConfig, StoreError> {
+        let tx = self.conn.transaction()?;
+        if !matches!(change, CategoryChange::Add(_)) {
+            let mut query = tx.prepare("SELECT DISTINCT category FROM apps")?;
+            let categories = query
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for path in categories {
+                let new = change.remap(&path).unwrap_or_else(|| match change {
+                    CategoryChange::Delete(branch) if branch.contains('/') => category::root(branch).into(),
+                    _ => category::OTHER.into(),
+                });
+                if new != path {
+                    tx.execute(
+                        "UPDATE apps SET category = ?1, category_manual = 1 WHERE category = ?2",
+                        params![new, path],
+                    )?;
+                }
+            }
+        }
+        let prev_raw = std::fs::read_to_string(config_file).ok();
+        let cfg = pylaios_core::config::change_category(config_file, change)?;
+        match tx.commit() {
+            Ok(()) => Ok(cfg),
+            Err(err) => {
+                // 数据库提交失败时补偿回滚已写入的 TOML 配置，避免两个存储不一致。
+                if let Some(raw) = prev_raw {
+                    let _ = pylaios_core::config::restore_config_raw(config_file, &raw);
+                }
+                Err(err.into())
+            }
+        }
     }
 
     pub fn set_app_hidden(&self, id: &str, hidden: bool) -> Result<(), StoreError> {
@@ -238,13 +350,76 @@ impl StateStore {
 
     /// 删除指定应用记录及其图标缓存（用于移除手动添加的应用）。
     pub fn delete_app(&self, id: &str) -> Result<bool, StoreError> {
-        let _ = self
-            .conn
-            .execute("DELETE FROM icon_cache WHERE app_id = ?1", params![id]);
+        if let Some(app) = self.list_apps(true)?.into_iter().find(|a| a.id == id) {
+            let (src_path, icon_index) =
+                crate::icon::resolve_icon_source(&app.exec_path, app.icon_location.as_deref());
+            let source_key = encode_path_lossless(&src_path);
+            let _ = self.conn.execute(
+                "DELETE FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2",
+                params![source_key, icon_index],
+            );
+        }
         let affected = self
             .conn
             .execute("DELETE FROM apps WHERE id = ?1", params![id])?;
         Ok(affected > 0)
+    }
+
+    /// 重写应用记录主键与历史引用（`exec_path` / `default_args` 变化导致应用 ID 变更时使用），
+    /// 并在同一流程中改写配置文件里的规则/方案引用；配置改写失败会回滚数据库事务。
+    pub fn rekey_app(
+        &mut self,
+        config_file: &Path,
+        old_id: &str,
+        new_id: &str,
+        updated: &AppEntry,
+    ) -> Result<(), StoreError> {
+        if old_id == new_id {
+            self.upsert_apps(std::slice::from_ref(updated))?;
+            return Ok(());
+        }
+        let prev_raw = std::fs::read_to_string(config_file).ok();
+        let tx = self.conn.transaction()?;
+        {
+            let args_json = serde_json::to_string(&updated.default_args)?;
+            let aliases_json = serde_json::to_string(&updated.aliases)?;
+            let working_dir = updated.working_dir.as_deref().map(encode_path_lossless);
+            tx.execute(
+                "UPDATE apps SET id=?1, name=?2, pinyin_full=?3, pinyin_abbr=?4, exec_path=?5, aumid=?6, source=?7, default_args=?8, working_dir=?9, icon_location=?10, aliases=?11, hidden=?12, updated_at=?13, category=?14, category_manual=?15 WHERE id=?16",
+                params![
+                    new_id,
+                    updated.name,
+                    updated.pinyin_full,
+                    updated.pinyin_abbr,
+                    encode_path_lossless(&updated.exec_path),
+                    updated.aumid,
+                    updated.source.as_str(),
+                    args_json,
+                    working_dir,
+                    updated.icon_location,
+                    aliases_json,
+                    if updated.hidden { 1i64 } else { 0i64 },
+                    updated.updated_at,
+                    category::normalize_category(&updated.category),
+                    updated.category_manual,
+                    old_id,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE open_history SET app_or_profile_id = ?1 WHERE app_or_profile_id = ?2",
+                params![new_id, old_id],
+            )?;
+        }
+        pylaios_core::config::rename_app_references(config_file, old_id, new_id)?;
+        match tx.commit() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let Some(raw) = prev_raw {
+                    let _ = pylaios_core::config::restore_config_raw(config_file, &raw);
+                }
+                Err(err.into())
+            }
+        }
     }
 
     pub fn record_open(
@@ -335,7 +510,7 @@ impl StateStore {
 
         let mut stmt = self.conn.prepare(
             "SELECT dir_hash, app_or_profile_id, timestamp FROM open_history
-             WHERE lower(ltrim(ext, '.')) = ?1
+             WHERE ext = ?1
              ORDER BY timestamp DESC LIMIT 500",
         )?;
         let rows = stmt.query_map([clean_ext], |row| {
@@ -374,37 +549,17 @@ impl StateStore {
         let mut stmt = self.conn.prepare(
             "SELECT width, height, rgba FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2 AND mtime = ?3",
         )?;
-        let mut rows = stmt.query(params![source_key, icon_index, mtime])?;
-        if let Some(row) = rows.next()? {
-            let width_i: i64 = row.get(0)?;
-            let height_i: i64 = row.get(1)?;
-            let rgba: Vec<u8> = row.get(2)?;
-            let (Ok(width), Ok(height)) = (u32::try_from(width_i), u32::try_from(height_i)) else {
-                return Err(StoreError::InvalidArgument(format!(
-                    "图标缓存行包含非法宽高 ({width_i}x{height_i})"
-                )));
-            };
-            let expected = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|p| p.checked_mul(4));
-            if width == 0
-                || height == 0
-                || width > crate::icon::MAX_ICON_DIMENSION
-                || height > crate::icon::MAX_ICON_DIMENSION
-                || expected != Some(rgba.len())
-            {
-                return Err(StoreError::InvalidArgument(format!(
-                    "图标缓存行尺寸越界或字节长度损坏 ({width}x{height}, {} bytes)",
-                    rgba.len()
-                )));
-            }
-            return Ok(Some(CachedIcon {
-                width,
-                height,
-                rgba,
-            }));
-        }
-        Ok(None)
+        let row = stmt
+            .query_row(params![source_key, icon_index, mtime], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .optional()?;
+        row.map(|(width_i, height_i, rgba)| decode_cached_icon_row(width_i, height_i, rgba))
+            .transpose()
     }
 
     /// 写入或更新应用 RGBA 图标缓存（校验安全尺寸上限，并清理同一 `(source_key, icon_index)` 的旧时间戳条目）。
@@ -452,6 +607,7 @@ impl StateStore {
     }
 
     /// 批量加载或提取应用图标（SQLite 底层错误向上传播；单应用权限/mtime/损坏缓存/GDI 异常记录结构化告警并优雅降级）。
+    /// 复用同一条预编译 SELECT，并把本轮所有新增/清理合并到单个事务提交，避免每个图标一次 fsync。
     pub fn load_or_extract_icons(
         &mut self,
         apps: &[AppEntry],
@@ -460,91 +616,151 @@ impl StateStore {
         use std::time::UNIX_EPOCH;
 
         let mut outcome = IconLoadOutcome::default();
-        for app in apps {
-            let (src_path, icon_index) =
-                crate::icon::resolve_icon_source(&app.exec_path, app.icon_location.as_deref());
-            let meta = match std::fs::metadata(&src_path) {
-                Ok(m) => m,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => {
-                    outcome.warnings.push(format!(
-                        "读取应用「{}」图标源元数据失败 ({}): {err}",
-                        app.name,
-                        src_path.display()
-                    ));
-                    continue;
-                }
-            };
-            let modified = match meta.modified() {
-                Ok(t) => t,
-                Err(err) => {
-                    outcome.warnings.push(format!(
-                        "读取应用「{}」图标源修改时间失败 ({}): {err}",
-                        app.name,
-                        src_path.display()
-                    ));
-                    continue;
-                }
-            };
-            let mtime = match modified.duration_since(UNIX_EPOCH) {
-                Ok(d) => match i64::try_from(d.as_secs()) {
-                    Ok(secs) => secs,
-                    Err(_) => {
+        let mut pending_writes: Vec<(String, i32, i64, CachedIcon)> = Vec::new();
+        let mut damaged_rows: Vec<(String, i32)> = Vec::new();
+
+        {
+            let mut select_stmt = self.conn.prepare(
+                "SELECT width, height, rgba FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2 AND mtime = ?3",
+            )?;
+            for app in apps {
+                let (mut src_path, mut icon_index) =
+                    crate::icon::resolve_icon_source(&app.exec_path, app.icon_location.as_deref());
+                let meta = match std::fs::metadata(&src_path) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == ErrorKind::NotFound && src_path != app.exec_path => {
+                        src_path = app.exec_path.clone();
+                        icon_index = 0;
+                        match std::fs::metadata(&src_path) {
+                            Ok(m) => m,
+                            Err(err2) if err2.kind() == ErrorKind::NotFound => continue,
+                            Err(err2) => {
+                                outcome.warnings.push(format!(
+                                    "读取应用「{}」图标源元数据失败 ({}): {err2}",
+                                    app.name,
+                                    src_path.display()
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
                         outcome.warnings.push(format!(
-                            "应用「{}」图标源修改时间超出范围 ({})",
+                            "读取应用「{}」图标源元数据失败 ({}): {err}",
                             app.name,
                             src_path.display()
                         ));
                         continue;
                     }
-                },
-                Err(err) => {
-                    outcome.warnings.push(format!(
-                        "应用「{}」图标源修改时间早于 UNIX 纪元 ({}): {err}",
-                        app.name,
-                        src_path.display()
-                    ));
-                    continue;
-                }
-            };
-            let source_key = encode_path_lossless(&src_path);
+                };
+                let modified = match meta.modified() {
+                    Ok(t) => t,
+                    Err(err) => {
+                        outcome.warnings.push(format!(
+                            "读取应用「{}」图标源修改时间失败 ({}): {err}",
+                            app.name,
+                            src_path.display()
+                        ));
+                        continue;
+                    }
+                };
+                let mtime = match modified.duration_since(UNIX_EPOCH) {
+                    Ok(d) => match i64::try_from(d.as_secs()) {
+                        Ok(secs) => secs,
+                        Err(_) => {
+                            outcome.warnings.push(format!(
+                                "应用「{}」图标源修改时间超出范围 ({})",
+                                app.name,
+                                src_path.display()
+                            ));
+                            continue;
+                        }
+                    },
+                    Err(err) => {
+                        outcome.warnings.push(format!(
+                            "应用「{}」图标源修改时间早于 UNIX 纪元 ({}): {err}",
+                            app.name,
+                            src_path.display()
+                        ));
+                        continue;
+                    }
+                };
+                let source_key = encode_path_lossless(&src_path);
 
-            match self.get_cached_icon(&source_key, icon_index, mtime) {
-                Ok(Some(cached)) => {
-                    outcome.icons.insert(app.id.clone(), cached);
-                    continue;
+                let cached_row = select_stmt
+                    .query_row(params![&source_key, icon_index, mtime], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                        ))
+                    })
+                    .optional()?;
+                if let Some((width_i, height_i, rgba)) = cached_row {
+                    match decode_cached_icon_row(width_i, height_i, rgba) {
+                        Ok(cached) => {
+                            outcome.icons.insert(app.id.clone(), cached);
+                            continue;
+                        }
+                        Err(StoreError::InvalidArgument(reason)) => {
+                            outcome.warnings.push(format!(
+                                "应用「{}」图标缓存行已损坏，正在清理重建: {reason}",
+                                app.name
+                            ));
+                            damaged_rows.push((source_key.clone(), icon_index));
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-                Ok(None) => {}
-                Err(StoreError::InvalidArgument(reason)) => {
-                    outcome.warnings.push(format!(
-                        "应用「{}」图标缓存行已损坏，正在清理重建: {reason}",
-                        app.name
-                    ));
-                    self.conn.execute(
-                        "DELETE FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2",
-                        params![source_key, icon_index],
-                    )?;
-                }
-                Err(err) => return Err(err),
-            }
 
-            match crate::icon::extract_app_icon(&app.exec_path, app.icon_location.as_deref()) {
-                Ok(Some(extracted)) => {
-                    let cached = CachedIcon {
-                        width: extracted.width,
-                        height: extracted.height,
-                        rgba: extracted.rgba,
-                    };
-                    self.put_cached_icon(&source_key, icon_index, mtime, &cached)?;
-                    outcome.icons.insert(app.id.clone(), cached);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    outcome
-                        .warnings
-                        .push(format!("提取应用「{}」图标失败: {err}", app.name));
+                match crate::icon::extract_app_icon(&app.exec_path, app.icon_location.as_deref()) {
+                    Ok(Some(extracted)) => {
+                        let cached = CachedIcon {
+                            width: extracted.width,
+                            height: extracted.height,
+                            rgba: extracted.rgba,
+                        };
+                        pending_writes.push((source_key, icon_index, mtime, cached.clone()));
+                        outcome.icons.insert(app.id.clone(), cached);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        outcome
+                            .warnings
+                            .push(format!("提取应用「{}」图标失败: {err}", app.name));
+                    }
                 }
             }
+        }
+
+        if !damaged_rows.is_empty() || !pending_writes.is_empty() {
+            let tx = self.conn.transaction()?;
+            {
+                let mut delete_stmt = tx.prepare(
+                    "DELETE FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2",
+                )?;
+                for (source_key, icon_index) in &damaged_rows {
+                    delete_stmt.execute(params![source_key, icon_index])?;
+                }
+                for (source_key, icon_index, _, _) in &pending_writes {
+                    delete_stmt.execute(params![source_key, icon_index])?;
+                }
+                let mut insert_stmt = tx.prepare(
+                    "INSERT INTO icon_cache (source_key, icon_index, mtime, width, height, rgba) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (source_key, icon_index, mtime, cached) in &pending_writes {
+                    insert_stmt.execute(params![
+                        source_key,
+                        icon_index,
+                        mtime,
+                        i64::from(cached.width),
+                        i64::from(cached.height),
+                        cached.rgba.as_slice(),
+                    ])?;
+                }
+            }
+            tx.commit()?;
         }
         Ok(outcome)
     }
@@ -591,11 +807,87 @@ impl StateStore {
     /// 撤销指定目录 `.openwith.toml` 的信任记录。
     pub fn revoke_dir_config(&self, dir_path: &Path) -> Result<bool, StoreError> {
         let key = normalize_trusted_dir_key(dir_path);
-        let affected = self.conn.execute(
+        let mut affected = self.conn.execute(
             "DELETE FROM trusted_dir_configs WHERE dir_path = ?1",
             params![key],
         )?;
+        // 目录已被删除/无法规范化时，原始编码可能因大小写、斜杠或 `\\?\` 前缀与存储键不一致，
+        // 此时逐条比较规范化路径并删除匹配记录，避免信任记录永久残留。
+        if affected == 0 {
+            let raw_key = encode_path_lossless(dir_path);
+            affected = self.conn.execute(
+                "DELETE FROM trusted_dir_configs WHERE dir_path = ?1",
+                params![raw_key],
+            )?;
+        }
+        if affected == 0 {
+            let target = Self::normalize_path_for_compare(dir_path);
+            let mut stmt = self
+                .conn
+                .prepare("SELECT dir_path FROM trusted_dir_configs")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut matched = Vec::new();
+            for row in rows {
+                let stored = row?;
+                let stored_path = decode_path_lossless(&stored).unwrap_or_else(|_| PathBuf::from(&stored));
+                if Self::normalize_path_for_compare(&stored_path) == target {
+                    matched.push(stored);
+                }
+            }
+            drop(stmt);
+            for stored in matched {
+                affected += self.conn.execute(
+                    "DELETE FROM trusted_dir_configs WHERE dir_path = ?1",
+                    params![stored],
+                )?;
+            }
+        }
         Ok(affected > 0)
+    }
+
+    fn normalize_path_for_compare(path: &Path) -> String {
+        // 目录可能已被删除：对最长的仍存在祖先做 canonicalize（展开 8.3 短名/规范化盘符），再把剩余分量拼回，
+        // 这样短路径（如 `XINGLI~1`）与信任时记录的长路径也能匹配。
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur: &Path = &abs;
+        let mut base: Option<PathBuf> = None;
+        loop {
+            if let Ok(canonical) = std::fs::canonicalize(cur) {
+                base = Some(canonical);
+                break;
+            }
+            let Some(name) = cur.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+        let resolved = if let Some(mut base) = base {
+            for part in tail.iter().rev() {
+                base.push(part);
+            }
+            base
+        } else {
+            abs
+        };
+        let raw = resolved.to_string_lossy().replace('/', "\\");
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let lower = trimmed.trim_end_matches('\\').to_ascii_lowercase();
+        if lower.len() == 2 && lower.ends_with(':') {
+            format!("{lower}\\")
+        } else {
+            lower
+        }
     }
 
     /// 列出所有当前受信任的目录级 `.openwith.toml` 记录。
@@ -687,9 +979,36 @@ fn normalize_trusted_dir_key(dir_path: &Path) -> String {
     encode_path_lossless(&canonical)
 }
 
-fn migrate_to_latest(conn: &mut Connection, from_version: i32) -> Result<(), StoreError> {
-    let tx = conn.transaction()?;
+fn referenced(cfg: &PylaiosConfig, app: &AppEntry) -> bool {
+    let refers = |spec: &str| {
+        let spec = spec.trim();
+        if let Some(cat) = spec.strip_prefix("category:") {
+            return !app.hidden
+                && category::parse_category(cat)
+                    .is_some_and(|c| category::contains(&c, &app.category));
+        }
+        !spec.starts_with("profile:") && (app.matches_id(spec) || app.matches_name(spec))
+    };
+    cfg.profiles.values().any(|p| refers(&p.app_id))
+        || cfg
+            .rules
+            .iter()
+            .flat_map(|r| r.target.iter().chain(&r.candidates))
+            .chain(
+                cfg.url_rules
+                    .iter()
+                    .flat_map(|r| r.target.iter().chain(&r.candidates)),
+            )
+            .any(|s| refers(s))
+}
 
+fn migrate_to_latest(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Another process can migrate while this connection is waiting on the writer lock.
+    let from_version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?;
+    if from_version >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
     tx.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS apps (
@@ -715,10 +1034,6 @@ fn migrate_to_latest(conn: &mut Connection, from_version: i32) -> Result<(), Sto
             app_or_profile_id TEXT NOT NULL,
             timestamp INTEGER NOT NULL
         );
-
-        DROP INDEX IF EXISTS idx_open_history_ext_dir;
-        CREATE INDEX IF NOT EXISTS idx_open_history_ext_dir_ts
-            ON open_history (ext, dir_hash, timestamp DESC);
 
         CREATE TABLE IF NOT EXISTS trusted_dir_configs (
             dir_path TEXT PRIMARY KEY,
@@ -790,6 +1105,39 @@ fn migrate_to_latest(conn: &mut Connection, from_version: i32) -> Result<(), Sto
         )?;
     }
 
+    if from_version < 4 {
+        tx.execute_batch(
+            "ALTER TABLE apps ADD COLUMN category TEXT NOT NULL DEFAULT '其他';
+                          ALTER TABLE apps ADD COLUMN category_manual INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        let mut query = tx.prepare("SELECT id, name, exec_path FROM apps")?;
+        let mut update = tx.prepare("UPDATE apps SET category = ?1 WHERE id = ?2")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            let path = decode_path_lossless(&row.get::<_, String>(2)?)?;
+            let cat = category::infer_category(&name, &path, &filters::supported_types(&path));
+            update.execute(params![cat, row.get::<_, String>(0)?])?;
+        }
+    }
+
+    if from_version < 5 {
+        // Schema v5：规范化历史扩展名并建立贴合实际查询模式的索引：
+        // - 按扩展名查 Frecency（等值 + 时间倒序）不再包 lower()/ltrim() 导致索引失效；
+        // - 最近历史列表与过期清理按 timestamp 索引直接读取，避免全表扫描与临时排序。
+        tx.execute_batch(
+            "UPDATE open_history
+                SET ext = lower(ltrim(ext, '.'))
+              WHERE ext <> lower(ltrim(ext, '.'));
+             DROP INDEX IF EXISTS idx_open_history_ext_dir;
+             DROP INDEX IF EXISTS idx_open_history_ext_dir_ts;
+             CREATE INDEX IF NOT EXISTS idx_open_history_ext_ts
+                ON open_history (ext, timestamp DESC);
+             CREATE INDEX IF NOT EXISTS idx_open_history_ts_id
+                ON open_history (timestamp DESC, id DESC);",
+        )?;
+    }
+
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -800,8 +1148,8 @@ fn upsert_in_tx(tx: &rusqlite::Transaction<'_>, apps: &[AppEntry]) -> Result<(),
         "
         INSERT INTO apps (
             id, name, pinyin_full, pinyin_abbr, exec_path, aumid, source,
-            default_args, working_dir, icon_location, aliases, hidden, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            default_args, working_dir, icon_location, aliases, hidden, updated_at, category, category_manual
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             pinyin_full = excluded.pinyin_full,
@@ -812,7 +1160,11 @@ fn upsert_in_tx(tx: &rusqlite::Transaction<'_>, apps: &[AppEntry]) -> Result<(),
             default_args = excluded.default_args,
             working_dir = excluded.working_dir,
             icon_location = excluded.icon_location,
+            aliases = CASE WHEN excluded.category_manual OR apps.aliases = '[]' OR apps.aliases = '' THEN excluded.aliases ELSE apps.aliases END,
+            category = CASE WHEN apps.category_manual AND NOT excluded.category_manual THEN apps.category ELSE excluded.category END,
+            category_manual = apps.category_manual OR excluded.category_manual,
             updated_at = excluded.updated_at
+        WHERE apps.source <> 'manual' OR excluded.source = 'manual'
         ",
     )?;
 
@@ -836,6 +1188,8 @@ fn upsert_in_tx(tx: &rusqlite::Transaction<'_>, apps: &[AppEntry]) -> Result<(),
             aliases_json,
             if app.hidden { 1i64 } else { 0i64 },
             app.updated_at,
+            category::normalize_category(&app.category),
+            app.category_manual,
         ])?;
     }
 
@@ -915,8 +1269,129 @@ mod tests {
             icon_location: None,
             aliases: vec!["alias,1".to_string(), "alias \"2\"".to_string()],
             hidden: false,
+            category: category::OTHER.into(),
+            category_manual: false,
             updated_at: 100,
         }
+    }
+
+    #[test]
+    fn rescan_keeps_manual_categories_sources_and_referenced_noise() {
+        let mut store = StateStore::open(Path::new(":memory:")).unwrap();
+        let mut pinned = make_entry("app:main", "Main", AppSourceKind::Registry);
+        let auto = pinned.clone();
+        pinned.category = "代码与文本/编辑器".into();
+        pinned.category_manual = true;
+        let manual = make_entry("app:m", "helper", AppSourceKind::Manual);
+        let mut collision = manual.clone();
+        collision.source = AppSourceKind::StartMenu;
+        store
+            .upsert_apps(&[
+                pinned,
+                manual,
+                make_entry("app:p", "ahelper", AppSourceKind::Registry),
+                make_entry("app:u", "bhelper", AppSourceKind::Registry),
+                make_entry("app:f", "chelpER", AppSourceKind::Registry),
+                make_entry("app:stale", "unins000", AppSourceKind::Registry),
+                make_entry("app:partial", "updater", AppSourceKind::StartMenu),
+                make_entry("app:valid", "Normal", AppSourceKind::StartMenu),
+            ])
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("pylaios_refs_{}.toml", std::process::id()));
+        std::fs::write(&path, "[profiles.dev]\napp_id='app:p'\nlabel='p'\n[[url_rules]]\nname='url'\naction='filter_picker'\ncandidates=['app:app:u']\n[[rules]]\nname='file'\naction='open'\ntarget='app:f'").unwrap();
+        let cfg = pylaios_core::load_or_create_config(&path).unwrap();
+        let report = store
+            .reconcile(
+                &[auto, collision],
+                &[AppSourceKind::Registry],
+                &HashSet::new(),
+                &cfg,
+            )
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(report.removed, 2);
+        let apps = store.list_apps(true).unwrap();
+        assert_eq!(
+            apps.iter().find(|a| a.id == "app:m").unwrap().source,
+            AppSourceKind::Manual
+        );
+        assert_eq!(
+            apps.iter().find(|a| a.id == "app:main").unwrap().category,
+            "代码与文本/编辑器"
+        );
+        assert!(
+            apps.iter()
+                .all(|a| !matches!(a.id.as_str(), "app:stale" | "app:partial"))
+        );
+    }
+
+    #[test]
+    fn delete_branch_falls_back_to_parent_then_other() {
+        let mut store = StateStore::open(Path::new(":memory:")).unwrap();
+        let dir = std::env::temp_dir().join(format!("pylaios_branch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut a = make_entry("a", "test", AppSourceKind::Manual);
+        a.category = "工作/项目".into();
+        store.upsert_apps(&[a]).unwrap();
+        store
+            .change_category(&path, &CategoryChange::Add("工作/项目".into()))
+            .unwrap();
+        for (del, expected) in [("工作/项目", "工作"), ("工作", "其他")] {
+            store
+                .change_category(&path, &CategoryChange::Delete(del.into()))
+                .unwrap();
+            assert_eq!(store.list_apps(true).unwrap()[0].category, expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_parent_does_not_leave_children_in_a_removed_category() {
+        let mut store = StateStore::open(Path::new(":memory:")).unwrap();
+        let dir = std::env::temp_dir().join(format!("pylaios_subtree_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut a = make_entry("id", "Test", AppSourceKind::Manual);
+        a.category = "工作/开发".into();
+        a.hidden = true;
+        store.upsert_apps(&[a]).unwrap();
+        store
+            .change_category(&path, &CategoryChange::Add("工作/开发".into()))
+            .unwrap();
+        store
+            .change_category(
+                &path,
+                &CategoryChange::Rename {
+                    from: "工作".into(),
+                    to: "日常".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.list_apps(true).unwrap()[0].category, "日常/开发");
+        let cfg = store
+            .change_category(&path, &CategoryChange::Delete("日常".into()))
+            .unwrap();
+        assert!(cfg.custom_categories.is_empty());
+        assert_eq!(store.list_apps(true).unwrap()[0].category, category::OTHER);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_rescan_removes_old_console_but_not_manual_console() {
+        let mut store = StateStore::open(Path::new(":memory:")).unwrap();
+        let mut auto = make_entry("auto", "CLI", AppSourceKind::Scoop);
+        auto.exec_path = std::env::current_exe().unwrap();
+        let manual = AppEntry {
+            id: "manual".into(),
+            source: AppSourceKind::Manual,
+            ..auto.clone()
+        };
+        store.upsert_apps(&[auto, manual.clone()]).unwrap();
+        let report = store.reconcile_apps(&[], &[]).unwrap();
+        assert_eq!(report.removed, 1);
+        assert_eq!(store.list_apps(true).unwrap(), [manual]);
     }
 
     #[test]
@@ -1029,6 +1504,8 @@ mod tests {
         let code = apps.iter().find(|a| a.id == "app:1").unwrap();
         assert_eq!(code.default_args, vec!["-r", "--new-window"]);
         assert_eq!(code.aliases, vec!["vsc", "code"]);
+        assert!(!code.category.is_empty());
+        assert!(!code.category_manual);
         let japp = apps.iter().find(|a| a.id == "app:2").unwrap();
         assert_eq!(japp.default_args, vec!["[]"]);
 
@@ -1179,6 +1656,34 @@ mod tests {
     }
 
     #[test]
+    fn revoke_dir_config_matches_deleted_directory_with_different_path_spelling() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("pylaios_revoke_deleted_{nanos}"));
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let db_path = root.join("state.db");
+        let store = StateStore::open(&db_path).unwrap();
+        store.trust_dir_config(&project, "abc123", 1_700_000_000).unwrap();
+
+        // 删除项目目录后，用大小写/末尾斜杠不同的路径撤销信任也必须成功
+        std::fs::remove_dir_all(&project).unwrap();
+        let different_spelling = PathBuf::from(
+            project
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_uppercase(),
+        );
+        assert!(store.revoke_dir_config(&different_spelling).unwrap());
+        assert!(store.list_trusted_dir_configs().unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn manual_app_survives_reconcile_and_can_be_deleted() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1207,5 +1712,62 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn frecency_query_normalizes_ext_case_and_leading_dot() {
+        let store = StateStore::open(Path::new(":memory:")).unwrap();
+        let now = 1_700_000_000i64;
+        store.record_open("d", "hash1", "app:test", now).unwrap();
+        let scores = store.query_ext_frecency(".D", "hash1", now).unwrap();
+        assert!(scores.get("app:test").copied().unwrap_or(0.0) > 0.0);
+        assert!(store.query_ext_frecency("txt", "hash1", now).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_load_icons_writes_cache_once_and_reuses_it() {
+        use std::time::UNIX_EPOCH;
+
+        let notepad = PathBuf::from(r"C:\Windows\System32\notepad.exe");
+        if !notepad.is_file() {
+            return;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("pylaios_batch_icon_{nanos}.db"));
+        let mut store = StateStore::open(&db_path).unwrap();
+        let mut app = make_entry("app:notepad", "Notepad", AppSourceKind::Registry);
+        app.exec_path = notepad;
+
+        let first = store
+            .load_or_extract_icons(std::slice::from_ref(&app))
+            .unwrap();
+        let icon = first.icons.get(&app.id).expect("notepad 图标应成功提取");
+        assert!(icon.width >= 16 && icon.height >= 16);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+        let cache_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM icon_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_rows, 1);
+
+        // 第二次调用应直接命中刚批量写入的缓存行，不重复插入。
+        let second = store
+            .load_or_extract_icons(std::slice::from_ref(&app))
+            .unwrap();
+        assert_eq!(second.icons.get(&app.id), Some(icon));
+        let cache_rows_after: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM icon_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_rows_after, 1);
+
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 }

@@ -67,17 +67,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(
-                                div()
-                                    .size(px(32.))
-                                    .rounded(px(10.))
-                                    .bg(pal.primary_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .child(lucide_icon(LucideIcon::Wand, 16.0, pal.primary_fg)),
-                            )
+                            .child(self.render_brand_icon_badge(32.0, 16.0, pal))
                             .child(
                                 div()
                                     .flex()

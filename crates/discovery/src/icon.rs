@@ -22,8 +22,39 @@ pub enum IconError {
     Win32 { op: &'static str, detail: String },
 }
 
-/// 解析 `icon_location`（如 `"C:\App\app.exe,0"` 或 `"C:\App\app.exe,-101"`），
-/// 返回规范化的源路径与图标索引；若为空或未提供则回退到 `(exec_path, 0)`。
+/// 展开路径中的 Windows 环境变量（如 `%windir%`、`%ProgramFiles(x86)%`）。
+#[cfg(windows)]
+fn expand_env_vars(raw: &str) -> String {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows::core::HSTRING;
+
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let src = HSTRING::from(raw);
+    let required = unsafe { ExpandEnvironmentStringsW(&src, None) };
+    if required == 0 || required > 32_768 {
+        return raw.to_string();
+    }
+    let mut buf = vec![0u16; required as usize];
+    let written = unsafe { ExpandEnvironmentStringsW(&src, Some(&mut buf)) };
+    if written == 0 || written as usize > buf.len() {
+        return raw.to_string();
+    }
+    let len = buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(written.saturating_sub(1) as usize);
+    String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(not(windows))]
+fn expand_env_vars(raw: &str) -> String {
+    raw.to_string()
+}
+
+/// 解析 `icon_location`（如 `"C:\App\app.exe,0"` 或 `"%windir%\system32\notepad.exe,0"`），
+/// 自动展开环境变量，返回规范化的源路径与图标索引；若为空或未提供则回退到 `(exec_path, 0)`。
 pub fn resolve_icon_source(exec_path: &Path, icon_location: Option<&str>) -> (PathBuf, i32) {
     let Some(raw) = icon_location.map(str::trim).filter(|s| !s.is_empty()) else {
         return (exec_path.to_path_buf(), 0);
@@ -35,7 +66,7 @@ pub fn resolve_icon_source(exec_path: &Path, icon_location: Option<&str>) -> (Pa
     {
         let clean = path_part.trim().trim_matches('"');
         if !clean.is_empty() {
-            return (PathBuf::from(clean), index);
+            return (PathBuf::from(expand_env_vars(clean)), index);
         }
     }
 
@@ -43,17 +74,12 @@ pub fn resolve_icon_source(exec_path: &Path, icon_location: Option<&str>) -> (Pa
     if clean.is_empty() {
         (exec_path.to_path_buf(), 0)
     } else {
-        (PathBuf::from(clean), 0)
+        (PathBuf::from(expand_env_vars(clean)), 0)
     }
 }
 
-/// 从可执行文件或自定义图标源提取 32-bit RGBA 图标像素。
-/// 若目标文件不存在或不包含图标返回 `Ok(None)`；Win32 GDI 转换异常返回 `Err(IconError)`。
 #[cfg(windows)]
-pub fn extract_app_icon(
-    exec_path: &Path,
-    icon_location: Option<&str>,
-) -> Result<Option<ExtractedIcon>, IconError> {
+fn extract_icon_from_source(src_path: &Path, icon_index: i32) -> Result<Option<ExtractedIcon>, IconError> {
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::UI::Shell::{
         ExtractIconExW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
@@ -72,7 +98,6 @@ pub fn extract_app_icon(
         }
     }
 
-    let (src_path, icon_index) = resolve_icon_source(exec_path, icon_location);
     if !src_path.exists() {
         return Ok(None);
     }
@@ -102,6 +127,23 @@ pub fn extract_app_icon(
     };
 
     hicon_to_rgba(hicon.0).map(Some)
+}
+
+/// 从可执行文件或自定义图标源提取 32-bit RGBA 图标像素。
+/// 若 `icon_location` 指向的文件不存在或无法提取图标，自动回退到 `exec_path` 本身。
+#[cfg(windows)]
+pub fn extract_app_icon(
+    exec_path: &Path,
+    icon_location: Option<&str>,
+) -> Result<Option<ExtractedIcon>, IconError> {
+    let (src_path, icon_index) = resolve_icon_source(exec_path, icon_location);
+    if let Some(icon) = extract_icon_from_source(&src_path, icon_index)? {
+        return Ok(Some(icon));
+    }
+    if src_path != exec_path || icon_index != 0 {
+        return extract_icon_from_source(exec_path, 0);
+    }
+    Ok(None)
 }
 
 #[cfg(not(windows))]
@@ -220,7 +262,7 @@ fn hicon_to_rgba(
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: width as i32,
-            // 负高度表示 Top-Down 扫描行，与 Slint RGBA 内存布局一致
+            // 负高度表示 Top-Down 扫描行，输出 RGBA 像素缓冲（与 UI 图标纹理布局一致）
             biHeight: -(height as i32),
             biPlanes: 1,
             biBitCount: 32,
@@ -357,6 +399,22 @@ mod tests {
             let icon = extract_app_icon(notepad, None).unwrap().unwrap();
             assert!(icon.width >= 16 && icon.height >= 16);
             assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+
+            // 验证包含 %windir% 环境变量的快捷方式 icon_location 也能正常展开并提取
+            let (expanded, idx) =
+                resolve_icon_source(notepad, Some(r"%windir%\system32\notepad.exe,0"));
+            assert_eq!(idx, 0);
+            assert!(expanded.exists(), "expected expanded path to exist: {expanded:?}");
+            let icon_env = extract_app_icon(notepad, Some(r"%windir%\system32\notepad.exe,0"))
+                .unwrap()
+                .unwrap();
+            assert!(icon_env.width >= 16 && icon_env.height >= 16);
+
+            // 验证无效 icon_location 能回退到 exec_path 提取
+            let icon_fallback = extract_app_icon(notepad, Some(r"C:\NonExistent\missing.ico,0"))
+                .unwrap()
+                .unwrap();
+            assert!(icon_fallback.width >= 16 && icon_fallback.height >= 16);
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::category::{CategoryChange, custom_paths, parse_category};
 use crate::model::{
     DiscoveryConfig, LaunchProfile, MemoryMode, ModifierConfig, MultiFileStrategy, PickerLayout,
     PylaiosConfig, RoutingRule, RuleAction, ThemeMode, UrlRule, WindowPosition,
@@ -239,7 +240,8 @@ pub fn load_or_create_config(path: &Path) -> Result<PylaiosConfig, ConfigError> 
         path: path.to_path_buf(),
         source,
     })?;
-    let cfg: PylaiosConfig = toml::from_str(&raw)?;
+    let mut cfg: PylaiosConfig = toml::from_str(&raw)?;
+    cfg.custom_categories = custom_paths(cfg.custom_categories.iter().map(String::as_str));
     Ok(cfg)
 }
 
@@ -364,25 +366,46 @@ fn validate_routing_rule(rule: &RoutingRule) -> Result<(), ConfigError> {
     if rule.name.trim().is_empty() {
         return Err(ConfigError::InvalidRule("规则名称不能为空".to_string()));
     }
-    match rule.action {
-        RuleAction::Open => {
-            if rule.target.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                return Err(ConfigError::InvalidRule(
-                    "静默直开（open）规则必须指定目标应用或预设（target）".to_string(),
-                ));
-            }
-        }
-        RuleAction::FilterPicker | RuleAction::PinPicker => {
-            let has_candidate = rule.candidates.iter().any(|c| !c.trim().is_empty());
-            if !has_candidate {
-                return Err(ConfigError::InvalidRule(
-                    "筛选/置顶弹窗规则必须至少指定一个候选应用（candidates）".to_string(),
-                ));
-            }
-        }
-        RuleAction::BlockWarn => {}
+    if let Some(raw) = &rule.min_size
+        && crate::size::parse_size_threshold(raw).is_none()
+    {
+        return Err(ConfigError::InvalidRule(format!(
+            "最小体积阈值 `{raw}` 格式无效（示例：50MB、100KB、512B）"
+        )));
     }
-    Ok(())
+    validate_action(rule.action, rule.target.as_deref(), &rule.candidates)
+}
+
+fn validate_action(
+    action: RuleAction,
+    target: Option<&str>,
+    candidates: &[String],
+) -> Result<(), ConfigError> {
+    let valid = |spec: &str| {
+        let spec = spec.trim();
+        if let Some(path) = spec.strip_prefix("category:") {
+            return action != RuleAction::Open && parse_category(path).is_some();
+        }
+        !spec
+            .strip_prefix("app:")
+            .or_else(|| spec.strip_prefix("profile:"))
+            .unwrap_or(spec)
+            .trim()
+            .is_empty()
+    };
+    match action {
+        RuleAction::Open if !target.is_some_and(valid) => Err(ConfigError::InvalidRule(
+            "静默直开必须指定一个应用或启动方案".into(),
+        )),
+        RuleAction::FilterPicker | RuleAction::PinPicker
+            if candidates.is_empty() || !candidates.iter().all(|c| valid(c)) =>
+        {
+            Err(ConfigError::InvalidRule(
+                "筛选/置顶必须指定有效的应用、启动方案或分类".into(),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn toml_string_array(items: &[String]) -> Array {
@@ -459,13 +482,7 @@ fn routing_rule_to_table(rule: &RoutingRule) -> Table {
         tbl["mime_prefix"] = value(mime);
     }
 
-    let action_str = match rule.action {
-        RuleAction::Open => "open",
-        RuleAction::FilterPicker => "filter_picker",
-        RuleAction::PinPicker => "pin_picker",
-        RuleAction::BlockWarn => "block_warn",
-    };
-    tbl["action"] = value(action_str);
+    tbl["action"] = value(rule.action.as_str());
 
     if let Some(target) = rule.target.as_deref().map(str::trim)
         && !target.is_empty()
@@ -497,7 +514,7 @@ pub fn append_routing_rule(path: &Path, rule: &RoutingRule) -> Result<(), Config
     let _lock = acquire_config_lock(path)?;
     let mut doc = load_doc_for_edit(path)?;
 
-    if !doc.contains_key("rules") {
+    if !doc.contains_key("rules") || doc["rules"].as_array().is_some_and(Array::is_empty) {
         doc["rules"] = Item::ArrayOfTables(ArrayOfTables::new());
     }
     let rules_aot = doc["rules"]
@@ -582,12 +599,15 @@ pub fn update_routing_rule(
     atomic_write(path, &rendered)
 }
 
-/// 调整 `[[rules]]` 规则顺序（将 `from` 移动到 `to`）。
+/// 调整 `[[rules]]` 规则顺序（将 `from` 移动到 `to`），保留原有注释与排版。
 pub fn move_routing_rule(path: &Path, from: usize, to: usize) -> Result<(), ConfigError> {
     let _lock = acquire_config_lock(path)?;
     let mut doc = load_doc_for_edit(path)?;
-    let mut cfg: PylaiosConfig = toml::from_str(&doc.to_string())?;
-    let len = cfg.rules.len();
+    let rules_aot = doc
+        .get_mut("rules")
+        .and_then(Item::as_array_of_tables_mut)
+        .ok_or(ConfigError::RuleIndexOutOfBounds { index: from, len: 0 })?;
+    let len = rules_aot.len();
     if from >= len {
         return Err(ConfigError::RuleIndexOutOfBounds { index: from, len });
     }
@@ -597,38 +617,66 @@ pub fn move_routing_rule(path: &Path, from: usize, to: usize) -> Result<(), Conf
     if from == to {
         return Ok(());
     }
-    let item = cfg.rules.remove(from);
-    cfg.rules.insert(to, item);
 
-    let mut aot = ArrayOfTables::new();
-    for r in &cfg.rules {
-        aot.push(routing_rule_to_table(r));
+    // 保留每个 Table 节点自身的 decor（注释/排版），只在数组内重新排序。
+    let mut tables: Vec<Table> = rules_aot.iter().cloned().collect();
+    rules_aot.clear();
+    let mut positions: Vec<usize> = tables.iter().filter_map(Table::position).collect();
+    positions.sort_unstable();
+    let item = tables.remove(from);
+    tables.insert(to, item);
+    // toml_edit 序列化时会按 Table::position 排序输出，重排数组后必须把原有位置槽位重新分配给新顺序，
+    // 否则写出结果仍保持旧顺序。
+    if positions.len() == tables.len() {
+        for (table, pos) in tables.iter_mut().zip(positions) {
+            table.set_position(pos);
+        }
     }
-    doc["rules"] = Item::ArrayOfTables(aot);
+    for table in tables {
+        rules_aot.push(table);
+    }
 
     let rendered = doc.to_string();
     let _: PylaiosConfig = toml::from_str(&rendered)?;
     atomic_write(path, &rendered)
 }
 
-/// 复制第 `index` 条 `[[rules]]` 规则并插入在其后。
+/// 复制第 `index` 条 `[[rules]]` 规则并插入在其后，保留其余规则原有注释与排版。
 pub fn duplicate_routing_rule(path: &Path, index: usize) -> Result<(), ConfigError> {
     let _lock = acquire_config_lock(path)?;
     let mut doc = load_doc_for_edit(path)?;
-    let mut cfg: PylaiosConfig = toml::from_str(&doc.to_string())?;
-    let len = cfg.rules.len();
-    if index >= len {
-        return Err(ConfigError::RuleIndexOutOfBounds { index, len });
-    }
-    let mut copy = cfg.rules[index].clone();
-    copy.name = format!("{} (副本)", copy.name);
-    cfg.rules.insert(index + 1, copy);
+    let cfg: PylaiosConfig = toml::from_str(&doc.to_string())?;
+    let copied_name = cfg
+            .rules
+            .get(index)
+            .map(|r| format!("{} (副本)", r.name))
+            .ok_or(ConfigError::RuleIndexOutOfBounds {
+                index,
+                len: cfg.rules.len(),
+            })?;
 
-    let mut aot = ArrayOfTables::new();
-    for r in &cfg.rules {
-        aot.push(routing_rule_to_table(r));
+    let rules_aot = doc
+        .get_mut("rules")
+        .and_then(Item::as_array_of_tables_mut)
+        .ok_or(ConfigError::RuleIndexOutOfBounds {
+            index,
+            len: cfg.rules.len(),
+        })?;
+    // 直接克隆原始 Table 节点以保留规则内的注释与模型未声明的未知字段，再仅改写名称。
+    let mut cloned = rules_aot
+        .get(index)
+        .cloned()
+        .ok_or(ConfigError::RuleIndexOutOfBounds {
+            index,
+            len: cfg.rules.len(),
+        })?;
+    cloned["name"] = value(copied_name.trim());
+    let mut tables: Vec<Table> = rules_aot.iter().cloned().collect();
+    rules_aot.clear();
+    tables.insert(index + 1, cloned);
+    for table in tables {
+        rules_aot.push(table);
     }
-    doc["rules"] = Item::ArrayOfTables(aot);
 
     let rendered = doc.to_string();
     let _: PylaiosConfig = toml::from_str(&rendered)?;
@@ -644,24 +692,7 @@ fn validate_url_rule(rule: &UrlRule) -> Result<(), ConfigError> {
             "网址规则必须至少指定一个域名模式（如 *.github.com）".to_string(),
         ));
     }
-    match rule.action {
-        RuleAction::Open => {
-            if rule.target.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                return Err(ConfigError::InvalidRule(
-                    "静默直开网址规则必须指定目标浏览器/应用".to_string(),
-                ));
-            }
-        }
-        RuleAction::FilterPicker | RuleAction::PinPicker => {
-            if !rule.candidates.iter().any(|c| !c.trim().is_empty()) {
-                return Err(ConfigError::InvalidRule(
-                    "筛选/置顶网址规则必须至少指定一个候选应用".to_string(),
-                ));
-            }
-        }
-        RuleAction::BlockWarn => {}
-    }
-    Ok(())
+    validate_action(rule.action, rule.target.as_deref(), &rule.candidates)
 }
 
 fn url_rule_to_table(rule: &UrlRule) -> Table {
@@ -674,13 +705,7 @@ fn url_rule_to_table(rule: &UrlRule) -> Table {
     if !rule.strip_query_params.is_empty() {
         tbl["strip_query_params"] = value(toml_string_array(&rule.strip_query_params));
     }
-    let action_str = match rule.action {
-        RuleAction::Open => "open",
-        RuleAction::FilterPicker => "filter_picker",
-        RuleAction::PinPicker => "pin_picker",
-        RuleAction::BlockWarn => "block_warn",
-    };
-    tbl["action"] = value(action_str);
+    tbl["action"] = value(rule.action.as_str());
     if let Some(target) = rule.target.as_deref().map(str::trim)
         && !target.is_empty()
     {
@@ -696,7 +721,7 @@ pub fn append_url_rule(path: &Path, rule: &UrlRule) -> Result<(), ConfigError> {
     validate_url_rule(rule)?;
     let _lock = acquire_config_lock(path)?;
     let mut doc = load_doc_for_edit(path)?;
-    if !doc.contains_key("url_rules") {
+    if !doc.contains_key("url_rules") || doc["url_rules"].as_array().is_some_and(Array::is_empty) {
         doc["url_rules"] = Item::ArrayOfTables(ArrayOfTables::new());
     }
     let aot = doc["url_rules"]
@@ -828,39 +853,224 @@ pub fn delete_launch_profile(path: &Path, key: &str) -> Result<(), ConfigError> 
     atomic_write(path, &rendered)
 }
 
+/// Update the category tree and references under the same config lock. Removing the
+/// last candidate disables the rule instead of widening it to all applications.
+pub fn change_category(path: &Path, change: &CategoryChange) -> Result<PylaiosConfig, ConfigError> {
+    let _lock = acquire_config_lock(path)?;
+    let mut doc = load_doc_for_edit(path)?;
+    let cfg: PylaiosConfig = toml::from_str(&doc.to_string())?;
+    let paths = change
+        .apply(&cfg.custom_categories)
+        .map_err(ConfigError::InvalidRule)?;
+    doc["custom_categories"] = value(toml_string_array(&paths));
+    if !matches!(change, CategoryChange::Add(_)) {
+        for section in ["rules", "url_rules"] {
+            let Some(item) = doc.get_mut(section) else {
+                continue;
+            };
+            if item.is_array() && !item.as_array().is_some_and(Array::is_empty) {
+                *item = Item::ArrayOfTables(
+                    item.clone()
+                        .into_array_of_tables()
+                        .map_err(|_| ConfigError::InvalidRule(section.into()))?,
+                );
+            }
+            let Some(tables) = item.as_array_of_tables_mut() else {
+                continue;
+            };
+            for table in tables.iter_mut() {
+                let Some(candidates) = table.get_mut("candidates").and_then(Item::as_array_mut)
+                else {
+                    continue;
+                };
+                let mut changed = false;
+                for i in (0..candidates.len()).rev() {
+                    let Some(category) = candidates
+                        .get(i)
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.trim().strip_prefix("category:"))
+                        .and_then(parse_category)
+                    else {
+                        continue;
+                    };
+                    match change.remap(&category) {
+                        Some(new) if new == category => continue,
+                        Some(new) => {
+                            candidates.replace(i, format!("category:{new}"));
+                        }
+                        None => {
+                            candidates.remove(i);
+                        }
+                    }
+                    changed = true;
+                }
+                if changed
+                    && candidates.is_empty()
+                    && matches!(
+                        table.get("action").and_then(Item::as_str),
+                        Some("filter_picker" | "pin_picker" | "filter" | "pin")
+                    )
+                {
+                    table["enabled"] = value(false);
+                }
+            }
+        }
+    }
+    let rendered = doc.to_string();
+    let updated = toml::from_str(&rendered)?;
+    atomic_write(path, &rendered)?;
+    Ok(updated)
+}
+
+/// 原地更新 `[discovery]` 节点，保留该节内无关键与注释。
 pub fn save_discovery_config(path: &Path, discovery: &DiscoveryConfig) -> Result<(), ConfigError> {
     let _lock = acquire_config_lock(path)?;
     let mut doc = load_doc_for_edit(path)?;
-    let mut tbl = Table::new();
+    if !doc.contains_key("discovery") {
+        doc["discovery"] = Item::Table(Table::new());
+    }
+    let tbl = doc["discovery"]
+        .as_table_mut()
+        .ok_or_else(|| ConfigError::InvalidRule("`discovery` 节点不是 TOML Table".to_string()))?;
     tbl["scan_start_menu"] = value(discovery.scan_start_menu);
     tbl["scan_registry"] = value(discovery.scan_registry);
     tbl["scan_scoop"] = value(discovery.scan_scoop);
     tbl["scan_path"] = value(discovery.scan_path);
     tbl["ignore_patterns"] = value(toml_string_array(&discovery.ignore_patterns));
-    let mut dirs_aot = ArrayOfTables::new();
-    for d in &discovery.custom_dirs {
-        let mut dt = Table::new();
-        dt["path"] = value(d.path.to_string_lossy().as_ref());
-        dt["max_depth"] = value(d.max_depth as i64);
-        dirs_aot.push(dt);
-    }
-    if !dirs_aot.is_empty() {
+    if discovery.custom_dirs.is_empty() {
+        tbl.remove("custom_dirs");
+    } else {
+        let mut dirs_aot = ArrayOfTables::new();
+        for d in &discovery.custom_dirs {
+            let mut dt = Table::new();
+            dt["path"] = value(d.path.to_string_lossy().as_ref());
+            dt["max_depth"] = value(d.max_depth as i64);
+            dirs_aot.push(dt);
+        }
         tbl["custom_dirs"] = Item::ArrayOfTables(dirs_aot);
     }
-    doc["discovery"] = Item::Table(tbl);
     let rendered = doc.to_string();
     let _: PylaiosConfig = toml::from_str(&rendered)?;
     atomic_write(path, &rendered)
 }
 
+/// 原地更新 `[modifiers]` 节点，保留该节注释并清理已废弃的 `secondary_edit` 键。
 pub fn save_modifiers_config(path: &Path, modifiers: &ModifierConfig) -> Result<(), ConfigError> {
     let _lock = acquire_config_lock(path)?;
     let mut doc = load_doc_for_edit(path)?;
-    let mut tbl = Table::new();
+    if !doc.contains_key("modifiers") {
+        doc["modifiers"] = Item::Table(Table::new());
+    }
+    let tbl = doc["modifiers"]
+        .as_table_mut()
+        .ok_or_else(|| ConfigError::InvalidRule("`modifiers` 节点不是 TOML Table".to_string()))?;
     tbl["force_picker"] = value(modifiers.force_picker.trim());
-    tbl["secondary_edit"] = value(modifiers.secondary_edit.trim());
     tbl["elevate_uac"] = value(modifiers.elevate_uac.trim());
-    doc["modifiers"] = Item::Table(tbl);
+    tbl.remove("secondary_edit");
+    let rendered = doc.to_string();
+    let _: PylaiosConfig = toml::from_str(&rendered)?;
+    atomic_write(path, &rendered)
+}
+
+/// 将配置文件原子恢复为指定原始文本（用于跨存储操作失败后的补偿回滚）。
+pub fn restore_config_raw(path: &Path, raw: &str) -> Result<(), ConfigError> {
+    let _lock = acquire_config_lock(path)?;
+    atomic_write(path, raw)
+}
+
+/// 以单次加锁、单次原子写入保存设置页的「快捷键 / 活跃场景 / 历史保留天数 / 修饰键」，
+/// 先整体校验再写回，避免多项设置只提交一部分导致界面与配置不一致。
+pub fn save_shortcut_settings(
+    path: &Path,
+    hotkey: &str,
+    active_profile: &str,
+    history_days: u32,
+    modifiers: &ModifierConfig,
+) -> Result<PylaiosConfig, ConfigError> {
+    let hk = hotkey.trim();
+    crate::validate_hotkey(hk).map_err(|msg| ConfigError::InvalidRule(msg.to_string()))?;
+    let profile = active_profile.trim();
+    if profile.is_empty() {
+        return Err(ConfigError::InvalidRule("活跃场景名不能为空".to_string()));
+    }
+    if history_days > 3650 {
+        return Err(ConfigError::InvalidRule(
+            "历史保留天数需为 0～3650 的整数".to_string(),
+        ));
+    }
+    crate::validate_modifier_combo(&modifiers.force_picker)
+        .map_err(|msg| ConfigError::InvalidRule(format!("强制弹选择器修饰键：{msg}")))?;
+    crate::validate_modifier_combo(&modifiers.elevate_uac)
+        .map_err(|msg| ConfigError::InvalidRule(format!("管理员提权修饰键：{msg}")))?;
+
+    let _lock = acquire_config_lock(path)?;
+    let mut doc = load_doc_for_edit(path)?;
+    if !doc.contains_key("general") {
+        doc["general"] = Item::Table(Table::new());
+    }
+    let general = doc["general"]
+        .as_table_mut()
+        .ok_or_else(|| ConfigError::InvalidRule("`general` 节点不是 TOML Table".to_string()))?;
+    general["hotkey"] = value(hk);
+    general["active_profile"] = value(profile);
+    general["history_days"] = value(i64::from(history_days));
+
+    if !doc.contains_key("modifiers") {
+        doc["modifiers"] = Item::Table(Table::new());
+    }
+    let mod_tbl = doc["modifiers"]
+        .as_table_mut()
+        .ok_or_else(|| ConfigError::InvalidRule("`modifiers` 节点不是 TOML Table".to_string()))?;
+    mod_tbl["force_picker"] = value(modifiers.force_picker.trim());
+    mod_tbl["elevate_uac"] = value(modifiers.elevate_uac.trim());
+    mod_tbl.remove("secondary_edit");
+
+    let rendered = doc.to_string();
+    let cfg: PylaiosConfig = toml::from_str(&rendered)?;
+    atomic_write(path, &rendered)?;
+    Ok(cfg)
+}
+
+/// 将规则、网址规则与启动方案中对 `old_id` 的应用引用原地改写为 `new_id`，保留文件注释。
+pub fn rename_app_references(
+    path: &Path,
+    old_id: &str,
+    new_id: &str,
+) -> Result<(), ConfigError> {
+    if old_id == new_id {
+        return Ok(());
+    }
+    let _lock = acquire_config_lock(path)?;
+    let mut doc = load_doc_for_edit(path)?;
+    for section in ["rules", "url_rules"] {
+        let Some(item) = doc.get_mut(section) else {
+            continue;
+        };
+        let Some(tables) = item.as_array_of_tables_mut() else {
+            continue;
+        };
+        for table in tables.iter_mut() {
+            if table.get("target").and_then(Item::as_str) == Some(old_id) {
+                table["target"] = value(new_id);
+            }
+            if let Some(candidates) = table.get_mut("candidates").and_then(Item::as_array_mut) {
+                for i in 0..candidates.len() {
+                    if candidates.get(i).and_then(|v| v.as_str()) == Some(old_id) {
+                        candidates.replace(i, new_id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(profiles) = doc.get_mut("profiles").and_then(Item::as_table_mut) {
+        for (_, item) in profiles.iter_mut() {
+            if let Some(profile) = item.as_table_mut()
+                && profile.get("app_id").and_then(Item::as_str) == Some(old_id)
+            {
+                profile["app_id"] = value(new_id);
+            }
+        }
+    }
     let rendered = doc.to_string();
     let _: PylaiosConfig = toml::from_str(&rendered)?;
     atomic_write(path, &rendered)
@@ -878,6 +1088,53 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pylaios_test_{prefix}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn legacy_url_defaults_to_open_and_multiselect_roundtrips() {
+        let dir = unique_temp_dir("url_rules");
+        let path = dir.join("config.toml");
+        let legacy: UrlRule =
+            toml::from_str("name='legacy'\nhost_glob=['example.org']\ntarget='app:x'").unwrap();
+        assert_eq!(legacy.action, RuleAction::Open);
+        assert!(legacy.candidates.is_empty());
+        load_or_create_config(&path).unwrap();
+        append_url_rule(&path, &legacy).unwrap();
+        let multi = UrlRule {
+            action: RuleAction::FilterPicker,
+            target: None,
+            candidates: vec![
+                "profile:dev".into(),
+                "category:浏览器".into(),
+                "app:y".into(),
+            ],
+            ..legacy
+        };
+        update_url_rule(&path, 0, &multi).unwrap();
+        assert_eq!(load_or_create_config(&path).unwrap().url_rules, [multi]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn category_changes_follow_both_rule_kinds_without_widening_filters() {
+        let dir = unique_temp_dir("categories");
+        let path = dir.join("config.toml");
+        fs::write(&path, "# keep\ncustom_categories=['Work/Dev']\n[[rules]]\nname='f'\naction='pin_picker'\ncandidates=['category:Work/Dev','app:x']\n[[url_rules]]\nname='u'\naction='filter_picker'\ncandidates=['category:Work/Dev']").unwrap();
+        let cfg = change_category(
+            &path,
+            &CategoryChange::Rename {
+                from: "Work".into(),
+                to: "项目".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.rules[0].candidates[0], "category:项目/Dev");
+        assert_eq!(cfg.url_rules[0].candidates[0], "category:项目/Dev");
+        let cfg = change_category(&path, &CategoryChange::Delete("项目/Dev".into())).unwrap();
+        assert_eq!(cfg.rules[0].candidates, ["app:x"]);
+        assert!(!cfg.url_rules[0].enabled);
+        assert!(fs::read_to_string(path).unwrap().contains("# keep"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -991,6 +1248,141 @@ mod tests {
         delete_routing_rule(&cfg_path, 0).unwrap();
         let cfg3 = load_or_create_config(&cfg_path).unwrap();
         assert!(cfg3.rules.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn move_and_duplicate_rules_preserve_rule_comments() {
+        let dir = unique_temp_dir("rule_comments");
+        let cfg_path = dir.join("config.toml");
+        let initial = "# 顶层注释\n[general]\ntheme = \"light\"\n\n# 第一条规则注释\n[[rules]]\nname = \"first\" # 行尾注释一\next = [\"rs\"]\naction = \"open\"\ntarget = \"app:a\"\nx_unknown = \"keep-me\"\n\n# 第二条规则注释\n[[rules]]\nname = \"second\" # 行尾注释二\next = [\"md\"]\naction = \"open\"\ntarget = \"app:b\"\n";
+        fs::write(&cfg_path, initial).unwrap();
+
+        duplicate_routing_rule(&cfg_path, 0).unwrap();
+        move_routing_rule(&cfg_path, 0, 2).unwrap();
+
+        let rendered = fs::read_to_string(&cfg_path).unwrap();
+        assert!(rendered.contains("# 顶层注释"));
+        assert!(rendered.contains("# 第一条规则注释"));
+        assert!(rendered.contains("# 行尾注释一"));
+        assert!(rendered.contains("# 第二条规则注释"));
+        assert!(rendered.contains("# 行尾注释二"));
+        // 复制规则应保留模型未声明的未知字段（原规则与副本各一份）
+        assert_eq!(rendered.matches("x_unknown = \"keep-me\"").count(), 2);
+
+        let cfg = load_or_create_config(&cfg_path).unwrap();
+        let names: Vec<&str> = cfg.rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["first (副本)", "second", "first"]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launch_profile_with_non_bare_key_roundtrips() {
+        let dir = unique_temp_dir("profile_key");
+        let cfg_path = dir.join("config.toml");
+        load_or_create_config(&cfg_path).unwrap();
+        let profile = LaunchProfile {
+            app_id: "app:abcdef123456".into(),
+            label: "中文方案".into(),
+            args: vec!["--flag".into(), "{path}".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            elevate: false,
+            multi_file: MultiFileStrategy::Merge,
+        };
+        // 界面自动生成的 key 含冒号与中文，必须能作为 TOML 表键无损往返
+        let key = "app:abcd_中文方案";
+        save_launch_profile(&cfg_path, key, &profile).unwrap();
+        let cfg = load_or_create_config(&cfg_path).unwrap();
+        assert_eq!(cfg.profiles.get(key), Some(&profile));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_discovery_and_modifiers_preserve_comments_and_drop_legacy_key() {
+        let dir = unique_temp_dir("discovery_comments");
+        let cfg_path = dir.join("config.toml");
+        let initial = "# 用户顶层注释\n[modifiers]\n# 修饰键注释\nforce_picker = \"Shift\"\nelevate_uac = \"Ctrl+Shift\"\nsecondary_edit = \"Alt\"\n\n[discovery]\n# 扫描注释\nscan_start_menu = true\nscan_registry = true\nscan_scoop = true\nscan_path = false\n";
+        fs::write(&cfg_path, initial).unwrap();
+
+        let modifiers = ModifierConfig {
+            force_picker: "Ctrl+Alt".into(),
+            elevate_uac: "Ctrl+Shift".into(),
+        };
+        save_modifiers_config(&cfg_path, &modifiers).unwrap();
+        let discovery = DiscoveryConfig {
+            scan_start_menu: false,
+            scan_registry: true,
+            scan_scoop: true,
+            scan_path: true,
+            custom_dirs: vec![crate::CustomScanDir {
+                path: PathBuf::from(r"D:\Portable"),
+                max_depth: 3,
+            }],
+            ignore_patterns: vec![r"(?i)^skip.*\.exe$".to_string()],
+        };
+        save_discovery_config(&cfg_path, &discovery).unwrap();
+
+        let rendered = fs::read_to_string(&cfg_path).unwrap();
+        assert!(rendered.contains("# 用户顶层注释"));
+        assert!(rendered.contains("# 修饰键注释"));
+        assert!(rendered.contains("# 扫描注释"));
+        assert!(!rendered.contains("secondary_edit"));
+        let cfg = load_or_create_config(&cfg_path).unwrap();
+        assert_eq!(cfg.modifiers, modifiers);
+        assert_eq!(cfg.discovery, discovery);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_shortcut_settings_is_atomic_and_validates_before_write() {
+        let dir = unique_temp_dir("shortcut_atomic");
+        let cfg_path = dir.join("config.toml");
+        let initial = "# 用户注释\n[general]\ntheme = \"dark\"\n\n[modifiers]\nforce_picker = \"Shift\"\n";
+        fs::write(&cfg_path, initial).unwrap();
+
+        // 非法主键必须在写入前被拒绝，原文件保持不变
+        let err = save_shortcut_settings(
+            &cfg_path,
+            "Alt+Shift+NotAKey",
+            "dev",
+            30,
+            &ModifierConfig::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidRule(_)));
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial);
+
+        // 空场景名也必须整体拒绝
+        assert!(
+            save_shortcut_settings(
+                &cfg_path,
+                "Alt+Shift+O",
+                "   ",
+                30,
+                &ModifierConfig::default(),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial);
+
+        let modifiers = ModifierConfig {
+            force_picker: "Ctrl+Alt".into(),
+            elevate_uac: "Ctrl+Shift".into(),
+        };
+        let cfg =
+            save_shortcut_settings(&cfg_path, "Alt+Shift+P", "work", 7, &modifiers).unwrap();
+        assert_eq!(cfg.general.hotkey, "Alt+Shift+P");
+        assert_eq!(cfg.general.active_profile, "work");
+        assert_eq!(cfg.general.history_days, 7);
+        assert_eq!(cfg.modifiers.force_picker, "Ctrl+Alt");
+        assert_eq!(cfg.general.theme, ThemeMode::Dark);
+        let text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(text.contains("# 用户注释"));
 
         fs::remove_dir_all(&dir).unwrap();
     }

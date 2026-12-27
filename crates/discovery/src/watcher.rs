@@ -283,7 +283,7 @@ fn run_incremental_reconcile(paths: &StoragePaths) {
             return;
         }
     };
-    match store.reconcile_apps(&outcome.apps, &outcome.succeeded_sources) {
+    match store.reconcile_scan(&outcome, &cfg) {
         Ok(report) => {
             if cfg.general.history_days > 0 {
                 let now = SystemTime::now()

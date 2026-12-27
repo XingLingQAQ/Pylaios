@@ -15,4 +15,5 @@ pylaios-router = { path = "../router" }
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows.workspace = true

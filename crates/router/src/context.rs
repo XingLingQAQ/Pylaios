@@ -88,32 +88,38 @@ pub fn enrich_request(
     }
 
     let primary = &targets[0];
-    let primary_ext = primary
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-
     let mut is_dir = false;
     let mut size_bytes = None;
     let mut size_error = None;
     let mut primary_exists_file = false;
 
-    if opts.need_size || opts.need_mime {
-        match std::fs::metadata(primary) {
-            Ok(meta) => {
-                is_dir = meta.is_dir();
-                if meta.is_file() {
-                    primary_exists_file = true;
+    match std::fs::metadata(primary) {
+        Ok(meta) => {
+            is_dir = meta.is_dir();
+            if meta.is_file() {
+                primary_exists_file = true;
+                if opts.need_size || opts.need_mime {
                     size_bytes = Some(meta.len());
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            if opts.need_size || opts.need_mime {
                 size_error = Some(err.to_string());
             }
         }
     }
+
+    let primary_ext = if is_dir {
+        pylaios_core::category::FOLDER_PSEUDO_EXT.to_string()
+    } else {
+        primary
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default()
+    };
 
     let mut mime_type = None;
     let mut mime_error = None;
@@ -170,7 +176,22 @@ fn sniff_mime_type(path: &Path) -> std::io::Result<Option<String>> {
     if n == 0 {
         return Ok(None);
     }
-    Ok(infer::get(&buf[..n]).map(|kind| kind.mime_type().to_string()))
+    let head = &buf[..n];
+    if let Some(kind) = infer::get(head) {
+        return Ok(Some(kind.mime_type().to_string()));
+    }
+    // 无魔数可识别时，对不含 NUL 且为有效 UTF-8（或仅在 8 KiB 截断边界被切开的多字节字符）的内容按纯文本处理，
+    // 使 `mime_prefix = "text/"` 规则对 .txt/.log/.md 等普通文本生效。
+    if !head.contains(&0) {
+        let is_utf8_text = match std::str::from_utf8(head) {
+            Ok(_) => true,
+            Err(err) => err.error_len().is_none(),
+        };
+        if is_utf8_text {
+            return Ok(Some("text/plain".to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// 解析 NTFS `Zone.Identifier` 备用数据流文本中的 `[ZoneTransfer]` -> `ZoneId=N`。
@@ -325,5 +346,53 @@ mod tests {
         assert_eq!(ctx.mime_type.as_deref(), Some("image/png"));
 
         let _ = std::fs::remove_file(&file_path);
+    }
+
+    #[test]
+    fn sniffs_plain_text_as_text_plain_without_extension() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let file_path = std::env::temp_dir().join(format!("pylaios_text_{nanos}"));
+        std::fs::write(&file_path, "plain text log line\nsecond line\n").unwrap();
+
+        let ctx = enrich_request(
+            std::slice::from_ref(&file_path),
+            "default",
+            ModifierState::default(),
+            EnrichOptions {
+                need_size: true,
+                need_mime: true,
+                need_zone: false,
+                need_processes: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(ctx.mime_type.as_deref(), Some("text/plain"));
+
+        let _ = std::fs::remove_file(&file_path);
+    }
+
+    #[test]
+    fn recognizes_directory_as_folder_pseudo_ext_even_with_dot_in_name() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_path = std::env::temp_dir().join(format!("pylaios_dir_{nanos}.project"));
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        let ctx = enrich_request(
+            std::slice::from_ref(&dir_path),
+            "default",
+            ModifierState::default(),
+            EnrichOptions::default(),
+        )
+        .unwrap();
+        assert!(ctx.is_dir);
+        assert_eq!(ctx.primary_ext, pylaios_core::category::FOLDER_PSEUDO_EXT);
+
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

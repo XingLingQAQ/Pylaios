@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 /// 单条 IPC 帧最大负载（1 MiB），防止恶意或损坏帧导致内存耗尽。
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+/// 写入一帧 JSON：4 字节小端无符号长度前缀 + UTF-8 JSON 负载，并立即 flush。
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), IpcError> {
     let payload = serde_json::to_vec(value)?;
     if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
@@ -23,6 +24,7 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<
     Ok(())
 }
 
+/// 读取一帧 JSON；长度为 0 或超过 [`MAX_FRAME_BYTES`] 时返回 `FrameTooLarge`，不分配对应缓冲区。
 pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, IpcError> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;

@@ -1,0 +1,291 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0); defaults to ref name'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Resolve version and commit
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]
+          sha=$(git rev-parse --verify "refs/tags/$INPUT_TAG^{commit}")
+          git checkout --detach "$sha"
+          python3 - <<'PY'
+          import os, tomllib
+          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          expected = "v" + version
+          actual = os.environ["INPUT_TAG"]
+          if actual != expected:
+              raise SystemExit(f"Tag/Cargo version mismatch: tag={actual}, Cargo.toml={expected}")
+          PY
+          printf 'sha=%s\ntag=%s\n' "$sha" "$INPUT_TAG" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: source
+    uses: ./.github/workflows/ci.yml
+    with:
+      commit: ${{ needs.source.outputs.sha }}
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: [source, ci]
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ needs.source.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: x64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pylaios-release-${{ matrix.arch }}
+
+      - name: Build release binaries and package assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $target = "${{ matrix.target }}"
+          $arch = "${{ matrix.arch }}"
+          $tag = $env:RELEASE_TAG
+
+          cargo build --locked --release --target $target --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $releaseDir = Join-Path "target" "$target\release"
+          $exePath = Join-Path $releaseDir "pylaios.exe"
+          $dllPath = Join-Path $releaseDir "pylaios_shell_ext.dll"
+
+          if (-not (Test-Path $exePath)) { throw "Missing $exePath" }
+          if (-not (Test-Path $dllPath)) { throw "Missing $dllPath" }
+
+          $outDir = Join-Path $env:RUNNER_TEMP "pylaios-release-$arch"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $stem = "pylaios-$tag-$arch"
+          Copy-Item -LiteralPath $exePath -Destination (Join-Path $outDir "$stem.exe")
+          Copy-Item -LiteralPath $exePath -Destination (Join-Path $outDir "$stem-setup.exe")
+
+          # Package optional Windows 11 modern context menu extension bundle
+          $extStage = Join-Path $env:RUNNER_TEMP "pylaios-shell-ext-$arch"
+          New-Item -ItemType Directory -Force -Path $extStage | Out-Null
+          Copy-Item -LiteralPath $dllPath -Destination (Join-Path $extStage "pylaios_shell_ext.dll")
+          Copy-Item -LiteralPath "extensions\shell-ext\AppxManifest.xml" -Destination (Join-Path $extStage "AppxManifest.xml")
+          Copy-Item -LiteralPath "scripts\register-shell-ext.ps1" -Destination (Join-Path $extStage "register-shell-ext.ps1")
+          Copy-Item -LiteralPath "scripts\unregister-shell-ext.ps1" -Destination (Join-Path $extStage "unregister-shell-ext.ps1")
+          Compress-Archive -Path (Join-Path $extStage "*") -DestinationPath (Join-Path $outDir "$stem-shell-ext.zip") -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pylaios-${{ matrix.arch }}
+          path: ${{ runner.temp }}/pylaios-release-${{ matrix.arch }}/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [source, ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Recheck tag assignment
+        shell: bash
+        run: |
+          test "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          for arch in x64 arm64; do
+            test -s "pylaios-$RELEASE_TAG-$arch.exe"
+            test -s "pylaios-$RELEASE_TAG-$arch-setup.exe"
+            test -s "pylaios-$RELEASE_TAG-$arch-shell-ext.zip"
+          done
+          test "$(find . -maxdepth 1 -type f | wc -l)" = "6"
+          sha256sum *.exe *.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate Release Notes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+
+          def run_git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+          prev_tag = ""
+          try:
+              prev_tag = run_git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^")
+          except subprocess.CalledProcessError:
+              pass
+
+          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+          log_output = run_git("log", "--no-merges", "--pretty=format:%h%x09%s", rev_range)
+
+          groups = {
+              "feat": [],
+              "fix": [],
+              "perf": [],
+              "other": [],
+          }
+          pattern = re.compile(r"^(feat|fix|perf)(?:\([^)]*\))?!?:\s*(.+)$", re.IGNORECASE)
+
+          for line in log_output.splitlines():
+              if not line.strip() or "\t" not in line:
+                  continue
+              short_hash, subject = line.split("\t", 1)
+              m = pattern.match(subject)
+              if m:
+                  kind = m.group(1).lower()
+                  desc = m.group(2).strip()
+                  groups[kind].append(f"- {desc} (`{short_hash}`)")
+              else:
+                  groups["other"].append(f"- {subject.strip()} (`{short_hash}`)")
+
+          lines = []
+          if prev_tag:
+              lines.append(f"## 更新内容（{prev_tag} → {tag}）")
+          else:
+              lines.append(f"## 更新内容（{tag}）")
+          lines.append("")
+
+          sections = [
+              ("新功能", groups["feat"]),
+              ("问题修复", groups["fix"]),
+              ("性能优化", groups["perf"]),
+              ("文档与其他", groups["other"]),
+          ]
+          has_commits = False
+          for title, items in sections:
+              if items:
+                  has_commits = True
+                  lines.append(f"### {title}")
+                  lines.extend(items)
+                  lines.append("")
+
+          if not has_commits:
+              lines.append("暂无新增非合并提交记录。")
+              lines.append("")
+
+          assets_dir = Path("release-assets")
+          expected_files = [
+              (f"pylaios-{tag}-x64-setup.exe", "Windows x64 原生安装程序（零 UAC、含开始菜单与卸载向导）"),
+              (f"pylaios-{tag}-x64.exe", "Windows x64 单文件便携版（同目录放 `.portable` 即便携存储）"),
+              (f"pylaios-{tag}-x64-shell-ext.zip", "Windows 11 一级现代右键菜单扩展包（x64，可选）"),
+              (f"pylaios-{tag}-arm64-setup.exe", "Windows ARM64 原生安装程序（零 UAC、含开始菜单与卸载向导）"),
+              (f"pylaios-{tag}-arm64.exe", "Windows ARM64 单文件便携版"),
+              (f"pylaios-{tag}-arm64-shell-ext.zip", "Windows 11 一级现代右键菜单扩展包（ARM64，可选）"),
+          ]
+
+          def fmt_size(num_bytes: int) -> str:
+              if num_bytes >= 1024 * 1024:
+                  return f"{num_bytes / (1024 * 1024):.2f} MB"
+              return f"{num_bytes / 1024:.1f} KB"
+
+          lines.append("### 安装包与校验文件")
+          for fname, desc in expected_files:
+              fpath = assets_dir / fname
+              size_str = fmt_size(fpath.stat().st_size)
+              lines.append(f"- `{fname}` ({size_str}) — {desc}")
+          sums_path = assets_dir / "SHA256SUMS.txt"
+          sums_size = fmt_size(sums_path.stat().st_size) if sums_path.exists() else "未知大小"
+          lines.append(f"- `SHA256SUMS.txt` ({sums_size}) — SHA-256 校验摘要")
+          lines.append("")
+
+          if sums_path.exists():
+              lines.append("### SHA256SUMS.txt 摘要")
+              lines.append("```text")
+              lines.append(sums_path.read_text(encoding="utf-8").strip())
+              lines.append("```")
+              lines.append("")
+
+          lines.append("### 提示")
+          lines.append(
+              "安装与升级均仅写入当前用户（HKCU），无需管理员权限，并会完整保留 `%APPDATA%\\Pylaios` 中的规则与配置；下载后建议对照 `SHA256SUMS.txt` 核验文件完整性。"
+          )
+          lines.append("")
+
+          Path("release_notes.md").write_text("\n".join(lines), encoding="utf-8")
+          print(Path("release_notes.md").read_text(encoding="utf-8"))
+          PY
+
+      - name: Upload assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${RELEASE_TAG}"
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$(git rev-parse HEAD)"
+          gh release create "$TAG" \
+            release-assets/*.exe \
+            release-assets/*.zip \
+            release-assets/SHA256SUMS.txt \
+            --verify-tag \
+            --title "Pylaios $TAG" \
+            --notes-file release_notes.md

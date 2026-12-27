@@ -1,4 +1,6 @@
 use super::*;
+use crate::theme::lucide_icon;
+use gpui_kit::assets::IconName as LucideIcon;
 
 impl<A: ConsoleActions> ConsoleView<A> {
     pub(super) fn render_rules_page(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -8,8 +10,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
             .flex_1()
             .min_w_0()
             .h_full()
-            .px(px(28.))
-            .py(px(22.))
+            .px(px(32.))
+            .py(px(26.))
             .flex()
             .flex_col()
             .gap(px(16.))
@@ -17,23 +19,24 @@ impl<A: ConsoleActions> ConsoleView<A> {
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
-                    .gap(px(12.))
+                    .gap(px(16.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(px(4.))
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_primary)
                                     .child("路由规则"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(13.))
                                     .text_color(pal.ink_muted)
                                     .child("按从上到下的顺序匹配；支持文件后缀、项目目录、体积、进程、安全拦截与网址分流"),
                             ),
@@ -139,21 +142,38 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     ),
                             )
                             .child(
-                                Button::new("btn-new-rule")
-                                    .small()
-                                    .primary()
-                                    .label(if self.rules_subtab == RulesSubTab::Files {
-                                        "+ 新建文件规则"
-                                    } else {
-                                        "+ 新建网址规则"
-                                    })
+                                div()
+                                    .id("btn-new-rule")
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded(px(10.))
+                                    .bg(pal.primary_bg)
+                                    .shadow_xs()
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.88))
+                                    .active(|s| s.opacity(0.76))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if this.rules_subtab == RulesSubTab::Files {
                                             this.open_rule_editor_sheet(None, None, window, cx);
                                         } else {
                                             this.open_url_rule_editor_sheet(None, window, cx);
                                         }
-                                    })),
+                                    }))
+                                    .child(lucide_icon(LucideIcon::Plus, 14.5, pal.primary_fg))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.primary_fg)
+                                            .child(if self.rules_subtab == RulesSubTab::Files {
+                                                "新建文件规则"
+                                            } else {
+                                                "新建网址规则"
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -250,8 +270,38 @@ impl<A: ConsoleActions> ConsoleView<A> {
             .into_any_element()
     }
 
+    fn rule_summary(
+        &self,
+        action: RuleAction,
+        target: Option<&str>,
+        candidates: &[String],
+    ) -> String {
+        match action {
+            RuleAction::Open => target
+                .map(|s| self.resolve_target_display(s).0)
+                .unwrap_or_else(|| "未指定目标".into()),
+            RuleAction::BlockWarn => "弹出安全拦截确认".into(),
+            _ if candidates.is_empty() => "未指定候选".into(),
+            _ => {
+                let mut summary = candidates
+                    .iter()
+                    .take(4)
+                    .map(|c| self.resolve_target_display(c).0)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                if candidates.len() > 4 {
+                    summary.push_str(&format!(" 等 {} 个候选", candidates.len()));
+                }
+                summary
+            }
+        }
+    }
+
     fn render_file_rules_list(&self, q: &str, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
         let total = self.rules.len();
+        let diagnostics =
+            pylaios_router::diagnose_file_rules(&self.rules, &self.apps, &self.profiles);
+        let diag_rule_count = diagnostics.iter().filter(|d| !d.is_empty()).count();
         let filtered: Vec<(usize, &RoutingRule)> = self
             .rules
             .iter()
@@ -267,16 +317,18 @@ impl<A: ConsoleActions> ConsoleView<A> {
                     return true;
                 }
                 r.name.to_ascii_lowercase().contains(q)
-                    || r.ext.iter().any(|e| e.to_ascii_lowercase().contains(q))
+                    || r.ext.iter().any(|e| {
+                        e.to_ascii_lowercase().contains(q)
+                            || (e.eq_ignore_ascii_case(pylaios_core::category::FOLDER_PSEUDO_EXT)
+                                && "文件夹".contains(q))
+                    })
                     || r.dir_paths
                         .iter()
                         .any(|d| d.to_ascii_lowercase().contains(q))
                     || r.has_ancestor
                         .iter()
                         .any(|a| a.to_ascii_lowercase().contains(q))
-                    || r.target
-                        .as_deref()
-                        .is_some_and(|t| t.to_ascii_lowercase().contains(q))
+                    || r.target.iter().chain(&r.candidates).any(|t| t.to_ascii_lowercase().contains(q) || self.resolve_target_display(t).0.to_ascii_lowercase().contains(q))
             })
             .collect();
 
@@ -308,17 +360,37 @@ impl<A: ConsoleActions> ConsoleView<A> {
             .flex()
             .flex_col()
             .gap(px(8.))
+            .when(diag_rule_count > 0, |el| {
+                el.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(pal.warning_bg)
+                        .text_xs()
+                        .text_color(pal.warning_text)
+                        .child(format!(
+                            "当前有 {diag_rule_count} 条文件规则存在诊断提示，建议检查下方标红或标黄条目"
+                        )),
+                )
+            })
             .children(filtered.into_iter().map(|(idx, rule)| {
                 let mut cond_tags: Vec<String> = Vec::new();
                 if !rule.ext.is_empty() {
-                    cond_tags.push(format!(
-                        "后缀: {}",
-                        rule.ext
-                            .iter()
-                            .map(|e| format!(".{e}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ));
+                    let ext_labels: Vec<String> = rule
+                        .ext
+                        .iter()
+                        .map(|e| {
+                            let clean = e.trim().trim_start_matches('.');
+                            if clean.eq_ignore_ascii_case(pylaios_core::category::FOLDER_PSEUDO_EXT)
+                            {
+                                "文件夹".to_string()
+                            } else {
+                                format!(".{clean}")
+                            }
+                        })
+                        .collect();
+                    cond_tags.push(format!("类型: {}", ext_labels.join(" ")));
                 }
                 if !rule.dir_paths.is_empty() {
                     let scope = if rule.dir_recursive {
@@ -355,20 +427,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                     cond_tags.push("匹配所有文件".to_string());
                 }
 
-                let target_summary = match rule.action {
-                    RuleAction::Open => rule
-                        .target
-                        .as_deref()
-                        .map(|t| self.resolve_target_display(t).0)
-                        .unwrap_or_else(|| "未指定目标".to_string()),
-                    RuleAction::FilterPicker | RuleAction::PinPicker => rule
-                        .candidates
-                        .iter()
-                        .map(|c| self.resolve_target_display(c).0)
-                        .collect::<Vec<_>>()
-                        .join("、"),
-                    RuleAction::BlockWarn => "弹出安全拦截确认".to_string(),
-                };
+                let target_summary = self.rule_summary(rule.action, rule.target.as_deref(), &rule.candidates);
 
                 div()
                     .p(px(12.))
@@ -577,11 +636,53 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .child(target_summary),
                             ),
                     )
+                    // 被动静态诊断提示（仅在存在问题时显示，最多展示 2 条）
+                    .when(!diagnostics[idx].is_empty(), |el| {
+                        let shown = diagnostics[idx].iter().take(2).cloned().collect::<Vec<_>>();
+                        let extra = diagnostics[idx].len().saturating_sub(2);
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .children(shown.into_iter().map(|d| {
+                                    let is_err =
+                                        d.severity == pylaios_router::DiagnosticSeverity::Error;
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(if is_err { pal.error_bg } else { pal.warning_bg })
+                                        .text_xs()
+                                        .text_color(if is_err {
+                                            pal.error_text
+                                        } else {
+                                            pal.warning_text
+                                        })
+                                        .child(format!(
+                                            "{} {}",
+                                            if is_err { "错误：" } else { "提示：" },
+                                            d.message
+                                        ))
+                                }))
+                                .when(extra > 0, |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(pal.ink_muted)
+                                            .child(format!("另有 {extra} 条诊断提示")),
+                                    )
+                                }),
+                        )
+                    })
             }))
             .into_any_element()
     }
 
     fn render_url_rules_list(&self, q: &str, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let diagnostics =
+            pylaios_router::diagnose_url_rules(&self.url_rules, &self.apps, &self.profiles);
+        let diag_rule_count = diagnostics.iter().filter(|d| !d.is_empty()).count();
         let filtered: Vec<(usize, &UrlRule)> = self
             .url_rules
             .iter()
@@ -591,6 +692,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                     return true;
                 }
                 r.name.to_ascii_lowercase().contains(q)
+                    || r.target.iter().chain(&r.candidates).any(|t| t.to_ascii_lowercase().contains(q) || self.resolve_target_display(t).0.to_ascii_lowercase().contains(q))
                     || r.host_glob
                         .iter()
                         .any(|h| h.to_ascii_lowercase().contains(q))
@@ -628,12 +730,22 @@ impl<A: ConsoleActions> ConsoleView<A> {
             .flex()
             .flex_col()
             .gap(px(8.))
+            .when(diag_rule_count > 0, |el| {
+                el.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(pal.warning_bg)
+                        .text_xs()
+                        .text_color(pal.warning_text)
+                        .child(format!(
+                            "当前有 {diag_rule_count} 条网址规则存在诊断提示，建议检查下方标红或标黄条目"
+                        )),
+                )
+            })
             .children(filtered.into_iter().map(|(idx, rule)| {
-                let target_name = rule
-                    .target
-                    .as_deref()
-                    .map(|t| self.resolve_target_display(t).0)
-                    .unwrap_or_else(|| "未指定".to_string());
+                let target_name = self.rule_summary(rule.action, rule.target.as_deref(), &rule.candidates);
                 div()
                     .p(px(12.))
                     .rounded(px(10.))
@@ -650,12 +762,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .items_center()
                             .justify_between()
                             .child(
-                                div().flex().items_center().gap(px(8.)).child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(rule.name.clone()),
-                                ),
+                                div().flex().items_center().gap(px(8.))
+                                    .child(div().text_xs().px(px(7.)).py(px(2.)).rounded(px(6.)).bg(pal.accent_bg).text_color(pal.accent_text).child(action_label(rule.action)))
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(rule.name.clone())),
                             )
                             .child(
                                 div()
@@ -754,6 +863,35 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                     .child(target_name),
                             ),
                     )
+                    .when(!diagnostics[idx].is_empty(), |el| {
+                        let shown = diagnostics[idx].iter().take(2).cloned().collect::<Vec<_>>();
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .children(shown.into_iter().map(|d| {
+                                    let is_err =
+                                        d.severity == pylaios_router::DiagnosticSeverity::Error;
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(if is_err { pal.error_bg } else { pal.warning_bg })
+                                        .text_xs()
+                                        .text_color(if is_err {
+                                            pal.error_text
+                                        } else {
+                                            pal.warning_text
+                                        })
+                                        .child(format!(
+                                            "{} {}",
+                                            if is_err { "错误：" } else { "提示：" },
+                                            d.message
+                                        ))
+                                })),
+                        )
+                    })
             }))
             .into_any_element()
     }

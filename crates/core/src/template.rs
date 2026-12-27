@@ -62,6 +62,25 @@ pub fn find_git_root(path: &Path) -> PathBuf {
     start_dir
 }
 
+/// 判断参数模板是否引用了目标文件路径相关的占位符。
+///
+/// 无目标启动（如后台"立即启动/测试方案"）时应过滤这类参数，避免把 `{path}` 字面量传给进程。
+pub fn template_uses_targets(template: &str) -> bool {
+    const KEYS: [&str; 10] = [
+        "{paths}",
+        "{path}",
+        "{dir}",
+        "{name}",
+        "{stem}",
+        "{ext}",
+        "{git_root}",
+        "{wsl_path}",
+        "{posix_path}",
+        "{path[",
+    ];
+    KEYS.iter().any(|key| template.contains(key))
+}
+
 /// 渲染单条命令行参数模板，支持 `{paths}` 展开为多个独立参数。
 /// 遇到非有效 UTF-8 路径时显式返回错误，不做有损 `` 替换。
 pub fn render_args(templates: &[String], targets: &[PathBuf]) -> Result<Vec<String>, TemplateError> {

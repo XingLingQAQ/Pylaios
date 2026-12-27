@@ -8,7 +8,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
             target_names.insert(app.id.clone(), app.name.clone());
         }
         for (key, profile) in &self.profiles {
-            target_names.insert(key.clone(), format!("{} [方案]", profile.label));
+            target_names.insert(format!("profile:{key}"), format!("{} [方案]", profile.label));
         }
         let target_names = std::sync::Arc::new(target_names);
         let rows: Vec<usize> = self
@@ -24,13 +24,14 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 if q.is_empty() {
                     return true;
                 }
-                let key = h
-                    .app_or_profile_id
-                    .strip_prefix("app:")
-                    .or_else(|| h.app_or_profile_id.strip_prefix("profile:"))
-                    .unwrap_or(&h.app_or_profile_id);
+                let key = h.app_or_profile_id.as_str();
                 let app_name = target_names.get(key).map(String::as_str).unwrap_or(key);
+                let ext_clean = h.ext.trim().trim_start_matches('.');
                 h.ext.to_ascii_lowercase().contains(&q)
+                    || (ext_clean.eq_ignore_ascii_case(pylaios_core::category::FOLDER_PSEUDO_EXT)
+                        && ("文件夹".contains(&q) || "目录".contains(&q)))
+                    || (ext_clean.eq_ignore_ascii_case("url")
+                        && ("网页链接".contains(&q) || "网址".contains(&q)))
                     || h.app_or_profile_id.to_ascii_lowercase().contains(&q)
                     || app_name.to_ascii_lowercase().contains(&q)
             })
@@ -39,6 +40,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
 
         div()
             .flex_1()
+            .min_h_0()
+            .w_full()
             .min_w_0()
             .h_full()
             .px(px(28.))
@@ -177,31 +180,45 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                                 range.map(|i| {
                                     let row = &this.history[rows[i]];
-                                    let key = row
-                                        .app_or_profile_id
-                                        .strip_prefix("app:")
-                                        .or_else(|| row.app_or_profile_id.strip_prefix("profile:"))
-                                        .unwrap_or(&row.app_or_profile_id);
+                                    let key = row.app_or_profile_id.as_str();
                                     let app_name = target_names
                                         .get(key)
                                         .cloned()
                                         .unwrap_or_else(|| key.to_string());
-                                let app_launch = row
-                                    .app_or_profile_id
-                                    .strip_prefix("app:")
-                                    .unwrap_or(&row.app_or_profile_id)
-                                    .to_string();
+                                let profile = key.strip_prefix("profile:").map(str::to_owned);
+                                let app_launch = profile.as_ref().and_then(|key| this.profiles.get(key))
+                                    .map_or_else(|| key.to_owned(), |p| p.app_id.clone());
                                 let ext_for_rule = row.ext.clone();
                                 let app_for_rule = row.app_or_profile_id.clone();
                                 let ext_label = {
                                     let s = row.ext.trim().trim_start_matches('.');
                                     if s.is_empty() {
                                         "无后缀 / 目录".to_string()
+                                    } else if s.eq_ignore_ascii_case(
+                                        pylaios_core::category::FOLDER_PSEUDO_EXT,
+                                    ) {
+                                        "文件夹".to_string()
+                                    } else if s.eq_ignore_ascii_case("url") {
+                                        "网页链接".to_string()
                                     } else {
                                         format!("*.{s}")
                                     }
                                 };
                                 let dir_short: String = row.dir_hash.chars().take(8).collect();
+                                let hist_meta = if dir_short.is_empty() {
+                                    format!(
+                                        "由 {} 打开 · {}",
+                                        app_name,
+                                        format_unix_relative(row.timestamp)
+                                    )
+                                } else {
+                                    format!(
+                                        "由 {} 打开 · {} · 目录指纹 {}",
+                                        app_name,
+                                        format_unix_relative(row.timestamp),
+                                        dir_short
+                                    )
+                                };
 
                                 div()
                                     .id(("hist-row", i))
@@ -236,12 +253,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                 div()
                                                     .text_xs()
                                                     .text_color(pal.ink_muted)
-                                                    .child(format!(
-                                                        "由 {} 打开 · {} · 目录指纹 {}",
-                                                        app_name,
-                                                        format_unix_relative(row.timestamp),
-                                                        dir_short
-                                                    )),
+                                                    .child(hist_meta),
                                             ),
                                     )
                                     .child(
@@ -253,7 +265,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                 cx.listener(move |this, _, window, cx| {
                                                     if let Err(e) = this
                                                         .actions
-                                                        .launch_app_directly(&app_launch, None)
+                                                        .launch_app_directly(&app_launch, profile.as_deref())
                                                     {
                                                         this.notify_err(e, window, cx);
                                                     }
@@ -265,6 +277,16 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                         let s = ext_for_rule.trim().trim_start_matches('.');
                                                         (!s.is_empty()).then(|| s.to_string())
                                                     };
+                                                    if ext_clean.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("url")) {
+                                                        this.active_tab = ConsoleTab::Rules;
+                                                        this.rules_subtab = RulesSubTab::Urls;
+                                                        this.open_url_rule_editor_sheet(
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        return;
+                                                    }
                                                     let target_ref = if app_for_rule.starts_with("app:")
                                                         || app_for_rule.starts_with("profile:")
                                                     {
@@ -272,11 +294,15 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                     } else {
                                                         format!("app:{app_for_rule}")
                                                     };
+                                                    let rule_name = match ext_clean.as_deref() {
+                                                        Some(e) if e.eq_ignore_ascii_case(pylaios_core::category::FOLDER_PSEUDO_EXT) => {
+                                                            "文件夹直开".to_string()
+                                                        }
+                                                        Some(e) => format!(".{e} 文件直开"),
+                                                        None => "新规则".to_string(),
+                                                    };
                                                     let prefill = RoutingRule {
-                                                        name: ext_clean
-                                                            .as_ref()
-                                                            .map(|e| format!(".{e} 文件直开"))
-                                                            .unwrap_or_else(|| "新规则".to_string()),
+                                                        name: rule_name,
                                                         enabled: true,
                                                         when_profile: vec![],
                                                         ext: ext_clean.into_iter().collect(),

@@ -1,4 +1,13 @@
+mod candidates;
 pub mod context;
+pub mod diagnostics;
+mod web;
+
+pub use candidates::expand_candidates;
+pub use diagnostics::{
+    DiagnosticSeverity, RuleDiagnostic, diagnose_file_rules, diagnose_url_rules,
+};
+pub use web::{evaluate_url_rules, is_web_url};
 pub mod dir_config;
 pub mod eval;
 

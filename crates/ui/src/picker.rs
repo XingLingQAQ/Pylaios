@@ -9,22 +9,201 @@ use gpui_kit::component::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use pylaios_core::{AppEntry, PickerLayout, ThemeMode};
-use pylaios_discovery::{CachedIcon, fuzzy_search_apps};
-use std::collections::{HashMap, HashSet};
+use pylaios_core::{AppEntry, LaunchProfile, PickerLayout, ThemeMode, WindowPosition};
+use pylaios_discovery::{CachedIcon, build_pinyin_keys, fuzzy_search_apps};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
 
-/// 后台异步加载应用图标后投递给选择器窗口的事件。
+/// 后台异步加载应用图标与系统元信息后投递给选择器窗口的事件。
 pub enum PickerBgEvent {
     IconsLoaded {
         icons: HashMap<String, CachedIcon>,
         warnings: usize,
     },
+    MetadataLoaded {
+        file_peek: Option<FilePeekInfo>,
+        win_recommended_paths: Vec<String>,
+        win_recommended_names: Vec<String>,
+        win_perceived_type: Option<String>,
+    },
     Error(String),
+}
+
+/// 预热选择器宿主接收的控制指令（免冷启动毫秒级复用同一 GPUI 浮层窗口）。
+pub enum PickerHostCommand<A: PickerActions> {
+    Show(Box<PickerInit>, A),
+    Shutdown,
+}
+
+#[cfg(windows)]
+mod win_popup {
+    use gpui_kit::Window;
+    use pylaios_core::WindowPosition;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
+    };
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GetCursorPos,
+        GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, SW_HIDE,
+        SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+
+    const PICKER_LOGICAL_W: u32 = 624;
+    const PICKER_LOGICAL_H: u32 = 540;
+
+    fn extract_hwnd(window: &Window) -> Option<HWND> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+            _ => None,
+        }
+    }
+
+    /// 配置原生 Windows 11 浮层样式：圆角 + DWM 阴影 + 非任务栏工具浮层（彻底与主应用窗口分离）。
+    pub fn configure_native_popup_window(window: &Window) {
+        let Some(hwnd) = extract_hwnd(window) else {
+            return;
+        };
+        unsafe {
+            let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next = (ex & !(WS_EX_APPWINDOW.0 as isize))
+                | (WS_EX_TOOLWINDOW.0 as isize)
+                | (WS_EX_TOPMOST.0 as isize);
+            if next != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    /// 按用户设置把浮层锁定为 624×540 逻辑尺寸（随窗口 DPI 缩放）并摆到光标所在显示器工作区：
+    /// `ScreenCenter` 居中，`CursorNear` 贴近光标并夹在工作区内。
+    pub fn apply_window_position(window: &Window, position: WindowPosition) {
+        let Some(hwnd) = extract_hwnd(window) else {
+            return;
+        };
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return;
+            }
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return;
+            }
+            let dpi = GetDpiForWindow(hwnd);
+            let dpi = if dpi == 0 { 96 } else { dpi };
+            let w = ((PICKER_LOGICAL_W * dpi) + 48) / 96;
+            let h = ((PICKER_LOGICAL_H * dpi) + 48) / 96;
+            let work = mi.rcWork;
+            let (x, y) = match position {
+                WindowPosition::ScreenCenter => (
+                    work.left + ((work.right - work.left) - w as i32) / 2,
+                    work.top + ((work.bottom - work.top) - h as i32) / 2,
+                ),
+                WindowPosition::CursorNear => {
+                    let max_x = work.right - w as i32;
+                    let max_y = work.bottom - h as i32;
+                    (
+                        (pt.x + 16).clamp(work.left, max_x.max(work.left)),
+                        (pt.y + 16).clamp(work.top, max_y.max(work.top)),
+                    )
+                }
+            };
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE);
+        }
+    }
+
+    /// 按设定位置展示浮层并可靠抢占前台键盘焦点（兼容 Explorer 双击/右键后的前台锁）。
+    pub fn show_and_focus_popup(window: &Window, position: WindowPosition) {
+        let Some(hwnd) = extract_hwnd(window) else {
+            return;
+        };
+        apply_window_position(window, position);
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(fg_tid, cur_tid, false);
+            }
+        }
+    }
+
+    /// 隐藏常驻浮层并立即回收空闲工作集。
+    pub fn hide_popup(window: &Window) {
+        let Some(hwnd) = extract_hwnd(window) else {
+            return;
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_popup {
+    use gpui_kit::Window;
+    use pylaios_core::WindowPosition;
+    pub fn configure_native_popup_window(_window: &Window) {}
+    pub fn show_and_focus_popup(_window: &Window, _position: WindowPosition) {}
+    pub fn hide_popup(_window: &Window) {}
 }
 
 /// 选择器窗口启动所需的初始数据。
@@ -34,9 +213,11 @@ pub struct PickerInit {
     pub target_ext: Option<String>,
     pub target_count: usize,
     pub apps: Vec<AppEntry>,
+    pub profiles: BTreeMap<String, LaunchProfile>,
     pub initial_icons: HashMap<String, CachedIcon>,
     pub theme: ThemeMode,
     pub layout: PickerLayout,
+    pub window_position: WindowPosition,
     pub elevate: bool,
     pub enable_quick_preview: bool,
     pub rule_banner: Option<String>,
@@ -55,7 +236,8 @@ pub struct PickerInit {
 
 /// 选择器与守护进程之间的业务动作接口。
 pub trait PickerActions: 'static {
-    fn start_icon_loader(&mut self) -> Option<Receiver<PickerBgEvent>>;
+    /// `need_icons = false` 时跳过图标缓存重载，仅启动文件预览/系统推荐等元数据加载线程。
+    fn start_icon_loader(&mut self, need_icons: bool) -> Option<Receiver<PickerBgEvent>>;
     fn launch_app(&mut self, app_id: &str, elevate: bool) -> Result<(), String>;
     fn save_ext_rule(&mut self, ext: &str, app_id: &str) -> Result<(), String>;
     fn set_theme(&mut self, theme: ThemeMode) -> Result<(), String>;
@@ -80,9 +262,12 @@ struct PickerView<A: PickerActions> {
     target_ext: Option<String>,
     target_count: usize,
     apps: Vec<AppEntry>,
+    profiles: BTreeMap<String, LaunchProfile>,
+    profile_picker_app: Option<AppEntry>,
     icons: HashMap<String, Arc<RenderImage>>,
     theme: ThemeMode,
     layout: PickerLayout,
+    window_position: WindowPosition,
     elevate: bool,
     remember_for_ext: bool,
     show_all_apps: bool,
@@ -101,8 +286,14 @@ struct PickerView<A: PickerActions> {
     last_click: Option<(String, Instant)>,
     error_banner: Option<String>,
     focus_handle: FocusHandle,
+    is_host: bool,
+    visible: bool,
+    shown_at: Instant,
+    was_ever_active: bool,
     _subscriptions: Vec<Subscription>,
     visible_cache: Option<Arc<PickerVisibleSet>>,
+    /// 每次 reconfigure 递增，用于丢弃上一轮 Show 迟到的后台元数据事件。
+    bg_generation: u64,
 }
 
 fn file_icon_for_ext(ext: Option<&str>) -> LucideIcon {
@@ -118,8 +309,17 @@ fn file_icon_for_ext(ext: Option<&str>) -> LucideIcon {
         }
         "mp4" | "mkv" | "webm" | "avi" | "mov" => LucideIcon::Film,
         "zip" | "7z" | "rar" | "tar" | "gz" | "xz" => LucideIcon::FileArchive,
-        "" => LucideIcon::FolderOpen,
+        "" | "folder" => LucideIcon::FolderOpen,
         _ => LucideIcon::FileText,
+    }
+}
+
+fn ext_display_label(ext: &str) -> String {
+    let clean = ext.trim().trim_start_matches('.');
+    if clean.eq_ignore_ascii_case(pylaios_core::category::FOLDER_PSEUDO_EXT) {
+        "文件夹".to_string()
+    } else {
+        format!(".{clean}")
     }
 }
 
@@ -179,6 +379,7 @@ fn classify_file_category(
     }
 
     match ext {
+        "folder" => FileCategory::Directory,
         "html" | "htm" | "mhtml" | "xhtml" | "url" | "webloc" | "svg" => FileCategory::Web,
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "c" | "cpp" | "cc"
         | "cxx" | "h" | "hpp" | "cs" | "java" | "kt" | "swift" | "rb" | "php" | "lua" | "zig"
@@ -353,7 +554,15 @@ fn score_and_partition_apps(
         FileCategory::Web | FileCategory::Document | FileCategory::Image
     );
     let cat_kws = category_keywords(category);
+    let cold_category = ctx
+        .history_scores
+        .is_empty()
+        .then(|| pylaios_core::category::expected_category(&ext_lower))
+        .flatten();
 
+    // The daemon already resolved names, category branches and profiles to launch IDs.
+    let pinned: HashSet<&str> = ctx.pinned_candidates.iter().map(String::as_str).collect();
+    let limit = MAX_RECOMMENDED.max(pinned.len());
     let mut scored: Vec<(f64, usize, AppEntry)> = Vec::with_capacity(enabled.len());
 
     for (orig_idx, app) in enabled.into_iter().enumerate() {
@@ -361,14 +570,8 @@ fn score_and_partition_apps(
         let browser = is_browser_app(&app);
         let norm_path = normalize_path_cmp(&app.exec_path);
         let name_lower = app.name.to_ascii_lowercase();
-        let id_lower = app.id.to_ascii_lowercase();
-
         // L1a：路由规则显式置顶/筛选命中（最高优先级）
-        if ctx.pinned_candidates.iter().any(|cand| {
-            let c = cand.trim().to_ascii_lowercase();
-            let stripped = c.strip_prefix("app:").unwrap_or(&c);
-            id_lower == c || id_lower == stripped || name_lower == c
-        }) {
+        if pinned.contains(app.id.as_str()) {
             score += 1000.0;
         }
 
@@ -424,6 +627,13 @@ fn score_and_partition_apps(
             }
         }
 
+        // At the recommendation threshold, below keyword, OS and explicit signals.
+        if let Some(expected) = cold_category
+            && pylaios_core::category::contains(expected, &app.category)
+            && (!browser || allow_browser_rec)
+        {
+            score += if score == 0.0 { RECOMMEND_THRESHOLD } else { 8.0 };
+        }
         scored.push((score, orig_idx, app));
     }
 
@@ -437,7 +647,7 @@ fn score_and_partition_apps(
     let mut recommended = Vec::new();
     let mut others = Vec::new();
     for (score, _, app) in scored {
-        if score >= RECOMMEND_THRESHOLD && recommended.len() < MAX_RECOMMENDED {
+        if score >= RECOMMEND_THRESHOLD && recommended.len() < limit {
             recommended.push(app);
         } else {
             others.push(app);
@@ -447,16 +657,28 @@ fn score_and_partition_apps(
 }
 
 impl<A: PickerActions> PickerView<A> {
-    fn new(init: PickerInit, mut actions: A, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        init: PickerInit,
+        mut actions: A,
+        is_host: bool,
+        initially_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let icons = cached_icons_into_images(init.initial_icons);
-        let bg_rx = actions.start_icon_loader();
+        let bg_rx = actions.start_icon_loader(true);
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入应用名、拼音或别名快速筛选…"));
         let focus_handle = cx.focus_handle();
 
-        // 自动聚焦搜索框，唤起即搜
-        search_input.focus_handle(cx).focus(window, cx);
+        win_popup::configure_native_popup_window(window);
+        if initially_visible {
+            win_popup::show_and_focus_popup(window, init.window_position);
+            search_input.focus_handle(cx).focus(window, cx);
+        } else {
+            win_popup::hide_popup(window);
+        }
 
         let sub =
             cx.subscribe_in(
@@ -477,27 +699,22 @@ impl<A: PickerActions> PickerView<A> {
                 },
             );
 
-        // 后台非阻塞接收图标加载结果
+        let sub_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !this.visible {
+                return;
+            }
+            if window.is_window_active() {
+                this.was_ever_active = true;
+            } else if this.was_ever_active
+                && this.shown_at.elapsed() > Duration::from_millis(120)
+            {
+                this.dismiss(window, cx);
+            }
+        });
+
+        // 后台非阻塞流式接收图标与系统推荐元信息加载结果
         if let Some(rx) = bg_rx {
-            cx.spawn(async move |this, cx| {
-                let bg = cx
-                    .background_executor()
-                    .spawn(async move { rx.recv().ok() });
-                if let Some(ev) = bg.await {
-                    let _ = this.update(cx, |view, cx| {
-                        match ev {
-                            PickerBgEvent::IconsLoaded { icons, .. } => {
-                                view.icons.extend(cached_icons_into_images(icons));
-                            }
-                            PickerBgEvent::Error(msg) => {
-                                view.error_banner = Some(msg);
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
+            Self::spawn_bg_receiver(rx, 1, cx);
         }
 
         let test_theme = match std::env::var("PYLAIOS_TEST_THEME")
@@ -528,9 +745,12 @@ impl<A: PickerActions> PickerView<A> {
             target_ext: init.target_ext,
             target_count: init.target_count,
             apps: init.apps,
+            profiles: init.profiles,
+            profile_picker_app: None,
             icons,
             theme: test_theme,
             layout: test_layout,
+            window_position: init.window_position,
             elevate: init.elevate,
             remember_for_ext: false,
             show_all_apps: false,
@@ -548,9 +768,160 @@ impl<A: PickerActions> PickerView<A> {
             last_click: None,
             error_banner: None,
             focus_handle,
-            _subscriptions: vec![sub],
+            is_host,
+            visible: initially_visible,
+            shown_at: Instant::now(),
+            was_ever_active: initially_visible && window.is_window_active(),
+            _subscriptions: vec![sub, sub_activation],
             visible_cache: None,
+            bg_generation: 1,
         }
+    }
+
+    fn spawn_bg_receiver(rx: Receiver<PickerBgEvent>, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut rx = rx;
+            loop {
+                let (next_rx, ev) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ev = rx.recv().ok();
+                        (rx, ev)
+                    })
+                    .await;
+                rx = next_rx;
+                let Some(ev) = ev else {
+                    break;
+                };
+                let ok = this
+                    .update(cx, |view, cx| {
+                        // 丢弃来自上一次 Show 的迟到事件，避免旧目标元数据覆盖当前目标。
+                        if view.bg_generation != generation {
+                            return;
+                        }
+                        match ev {
+                            PickerBgEvent::IconsLoaded { icons, .. } => {
+                                view.extend_missing_icons(icons);
+                            }
+                            PickerBgEvent::MetadataLoaded {
+                                file_peek,
+                                win_recommended_paths,
+                                win_recommended_names,
+                                win_perceived_type,
+                            } => {
+                                if file_peek.is_some() {
+                                    view.file_peek = file_peek;
+                                }
+                                if !win_recommended_paths.is_empty()
+                                    || !win_recommended_names.is_empty()
+                                    || win_perceived_type.is_some()
+                                {
+                                    view.win_recommended_paths = win_recommended_paths;
+                                    view.win_recommended_names = win_recommended_names;
+                                    view.win_perceived_type = win_perceived_type;
+                                }
+                                // 无论仅 file_peek 变化还是系统推荐到达，都必须让推荐缓存失效后重算。
+                                view.visible_cache = None;
+                            }
+                            PickerBgEvent::Error(msg) => {
+                                view.error_banner = Some(msg);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_host {
+            self.visible = false;
+            self.was_ever_active = false;
+            self.profile_picker_app = None;
+            win_popup::hide_popup(window);
+            cx.notify();
+        } else {
+            window.remove_window();
+            cx.quit();
+        }
+    }
+
+    /// 仅把当前尚未缓存的图标解码为 `RenderImage`，避免预热宿主机每次 Show 都重复创建纹理。
+    fn extend_missing_icons(&mut self, icons: HashMap<String, CachedIcon>) {
+        let missing: HashMap<String, CachedIcon> = icons
+            .into_iter()
+            .filter(|(app_id, _)| !self.icons.contains_key(app_id))
+            .collect();
+        if !missing.is_empty() {
+            self.icons.extend(cached_icons_into_images(missing));
+        }
+    }
+
+    /// 预热宿主模式下原位刷新目标文件与候选应用，保留已解码图标缓存并毫秒级唤醒浮层。
+    fn reconfigure(
+        &mut self,
+        init: PickerInit,
+        mut actions: A,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if init.theme != self.theme {
+            apply_pylaios_theme(init.theme, cx);
+            self.theme = init.theme;
+        }
+        if !init.initial_icons.is_empty() {
+            self.extend_missing_icons(init.initial_icons);
+        }
+        // 应用集合未出现缺少图标的新 ID 时，无需再次打开 SQLite 重载并解码全部图标。
+        let need_icons = init.apps.iter().any(|a| !self.icons.contains_key(&a.id));
+        let bg_rx = actions.start_icon_loader(need_icons);
+        self.actions = actions;
+        self.target_title = init.target_title;
+        self.target_subtitle = init.target_subtitle;
+        self.target_ext = init.target_ext;
+        self.target_count = init.target_count;
+        self.apps = init.apps;
+        self.profiles = init.profiles;
+        self.profile_picker_app = None;
+        self.layout = init.layout;
+        self.window_position = init.window_position;
+        self.elevate = init.elevate;
+        self.remember_for_ext = false;
+        self.show_all_apps = false;
+        self.rule_banner = init.rule_banner;
+        self.file_peek = init.file_peek;
+        self.pinned_candidates = init.pinned_candidates;
+        self.history_scores = init.history_scores;
+        self.win_recommended_paths = init.win_recommended_paths;
+        self.win_recommended_names = init.win_recommended_names;
+        self.win_perceived_type = init.win_perceived_type;
+        self.search_query.clear();
+        self.search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.selected_idx = 0;
+        self.hovered_idx = None;
+        self.last_click = None;
+        self.error_banner = None;
+        self.visible_cache = None;
+        self.visible = true;
+        self.shown_at = Instant::now();
+        self.was_ever_active = false;
+        self.bg_generation = self.bg_generation.wrapping_add(1);
+        let generation = self.bg_generation;
+
+        if let Some(rx) = bg_rx {
+            Self::spawn_bg_receiver(rx, generation, cx);
+        }
+
+        win_popup::show_and_focus_popup(window, self.window_position);
+        self.search_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     /// 将已启用应用拆分为「推荐应用」和「其余应用」（4 层混合推荐 + 严格门槛，宁缺毋滥）。
@@ -569,19 +940,95 @@ impl<A: PickerActions> PickerView<A> {
         )
     }
 
+    fn profiles_for_app(&self, app: &AppEntry) -> Vec<(String, LaunchProfile)> {
+        if app.id.starts_with("profile:") {
+            return Vec::new();
+        }
+        self.profiles
+            .iter()
+            .filter(|(_, p)| app.matches_id(&p.app_id) || app.matches_name(&p.app_id))
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect()
+    }
+
+    fn build_profile_choice(parent: &AppEntry, key: &str, profile: &LaunchProfile) -> AppEntry {
+        let mut choice = parent.clone();
+        choice.id = format!("profile:{key}");
+        choice.name = format!("{} · {} [方案]", profile.label, parent.name);
+        (choice.pinyin_full, choice.pinyin_abbr) = build_pinyin_keys(&choice.name);
+        if !profile.args.is_empty() {
+            choice.default_args = profile.args.clone();
+        }
+        choice
+    }
+
+    fn enter_profile_subview(&mut self, app: AppEntry, cx: &mut Context<Self>) {
+        self.profile_picker_app = Some(app);
+        self.visible_cache = None;
+        self.selected_idx = 0;
+        self.hovered_idx = None;
+        cx.notify();
+    }
+
+    fn exit_profile_subview(&mut self, cx: &mut Context<Self>) {
+        if self.profile_picker_app.take().is_some() {
+            self.visible_cache = None;
+            self.selected_idx = 0;
+            self.hovered_idx = None;
+            cx.notify();
+        }
+    }
+
     fn visible_apps(&mut self) -> Arc<PickerVisibleSet> {
         if let Some(visible) = &self.visible_cache {
             return visible.clone();
         }
+
+        let q = self.search_query.trim();
+        if let Some(parent) = self.profile_picker_app.clone() {
+            let mut choices = vec![parent.clone()];
+            for (key, prof) in self.profiles_for_app(&parent) {
+                choices.push(Self::build_profile_choice(&parent, &key, &prof));
+            }
+            let apps = if q.is_empty() {
+                choices
+            } else {
+                fuzzy_search_apps(&choices, q)
+                    .into_iter()
+                    .map(|m| m.app.clone())
+                    .collect()
+            };
+            let visible = Arc::new(PickerVisibleSet {
+                apps,
+                rec_count: 0,
+                other_count: 0,
+                rec_ids: HashSet::new(),
+                is_searching: !q.is_empty(),
+            });
+            self.visible_cache = Some(visible.clone());
+            return visible;
+        }
+
         let (recommended, others) = self.partition_apps();
         let rec_ids: HashSet<String> = recommended.iter().map(|a| a.id.clone()).collect();
         let rec_count = recommended.len();
         let other_count = others.len();
-        let q = self.search_query.trim();
 
         if !q.is_empty() {
             let mut pool = recommended;
             pool.extend(others);
+            let mut existing_ids: HashSet<String> = pool.iter().map(|a| a.id.clone()).collect();
+            // 不克隆整份应用池：遍历原始候选，只追加尚未存在的启动方案行。
+            let mut profile_choices = Vec::new();
+            for app in &pool {
+                for (key, prof) in self.profiles_for_app(app) {
+                    let pid = format!("profile:{key}");
+                    if existing_ids.insert(pid) {
+                        profile_choices.push(Self::build_profile_choice(app, &key, &prof));
+                    }
+                }
+            }
+            pool.extend(profile_choices);
             let matched: Vec<AppEntry> = fuzzy_search_apps(&pool, q)
                 .into_iter()
                 .map(|m| m.app.clone())
@@ -627,8 +1074,7 @@ impl<A: PickerActions> PickerView<A> {
         }
         match self.actions.launch_app(app_id, self.elevate) {
             Ok(()) => {
-                window.remove_window();
-                cx.quit();
+                self.dismiss(window, cx);
             }
             Err(err) => {
                 self.error_banner = Some(err);
@@ -672,7 +1118,16 @@ impl<A: PickerActions> PickerView<A> {
     }
 
     fn render_app_icon(&self, app: &AppEntry, size: f32, pal: Palette) -> AnyElement {
-        if let Some(icon) = self.icons.get(&app.id) {
+        let resolved_icon = self.icons.get(&app.id).or_else(|| {
+            let key = app.id.strip_prefix("profile:")?;
+            let prof = self.profiles.get(key)?;
+            let parent = self
+                .apps
+                .iter()
+                .find(|a| a.matches_id(&prof.app_id) || a.matches_name(&prof.app_id))?;
+            self.icons.get(&parent.id)
+        });
+        if let Some(icon) = resolved_icon {
             div()
                 .size(px(size))
                 .rounded(px(9.))
@@ -905,8 +1360,17 @@ impl<A: PickerActions> PickerView<A> {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.))
-            .child(wheel);
+            .gap(px(10.));
+
+        if let Some(parent) = &self.profile_picker_app {
+            wrapper = wrapper.child(
+                div()
+                    .w_full()
+                    .child(self.render_profile_subview_bar(parent, pal, cx)),
+            );
+        }
+
+        wrapper = wrapper.child(wheel);
 
         if !vis.is_searching && vis.rec_count > 0 && vis.other_count > 0 {
             wrapper = wrapper.child(div().w(px(220.)).child(self.render_expand_button(
@@ -926,16 +1390,18 @@ impl<A: PickerActions> PickerView<A> {
     ) -> AnyElement {
         let mut col = div().w_full().flex_1().min_h_0().flex().flex_col().gap(px(10.));
 
-        if !vis.is_searching {
+        if let Some(parent) = &self.profile_picker_app {
+            col = col.child(self.render_profile_subview_bar(parent, pal, cx));
+        } else if !vis.is_searching {
             let ext_hint = if vis.rec_count == 0 {
                 self.target_ext
                     .as_deref()
-                    .map(|e| format!("暂无 .{e} 专属推荐 · 全部应用"))
+                    .map(|e| format!("暂无 {} 专属推荐 · 全部应用", ext_display_label(e)))
                     .unwrap_or_else(|| "暂无专属推荐 · 全部应用".to_string())
             } else {
                 self.target_ext
                     .as_deref()
-                    .map(|e| format!("为 .{e} 推荐"))
+                    .map(|e| format!("为 {} 推荐", ext_display_label(e)))
                     .unwrap_or_else(|| "推荐应用".to_string())
             };
             let count_label = if self.show_all_apps || vis.rec_count == 0 {
@@ -981,6 +1447,12 @@ impl<A: PickerActions> PickerView<A> {
                             };
                             let is_sel = i == this.selected_idx;
                             let is_rec = visible_apps.rec_ids.contains(&app.id);
+                            let prof_cnt = if this.profile_picker_app.is_none() {
+                                this.profiles_for_app(app).len()
+                            } else {
+                                0
+                            };
+                            let app_for_prof = app.clone();
                             let app_id = app.id.clone();
                             let shortcut_tag = (i < 9).then(|| format!("{}", i + 1));
 
@@ -1036,7 +1508,33 @@ impl<A: PickerActions> PickerView<A> {
                                                 .child(sc),
                                         )
                                     })
-                                    .when(this.show_all_apps && is_rec, |el| {
+                                    .when(prof_cnt > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("grid-app-profiles", i))
+                                                .absolute()
+                                                .top(px(7.))
+                                                .right(px(8.))
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(pal.success_bg)
+                                                .hover(|s| s.opacity(0.85))
+                                                .cursor_pointer()
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.success_text)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.enter_profile_subview(
+                                                        app_for_prof.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(format!("{prof_cnt} 方案 ▸")),
+                                        )
+                                    })
+                                    .when(prof_cnt == 0 && this.show_all_apps && is_rec, |el| {
                                         el.child(
                                             div()
                                                 .absolute()
@@ -1091,6 +1589,44 @@ impl<A: PickerActions> PickerView<A> {
         col.into_any_element()
     }
 
+    fn render_profile_subview_bar(
+        &self,
+        parent: &AppEntry,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .px(px(4.))
+            .pb(px(4.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .id("profile-subview-back")
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(pal.subtle_bg)
+                    .hover(|s| s.bg(pal.hover_bg))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.ink_primary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.exit_profile_subview(cx);
+                    }))
+                    .child(format!("← 返回 · 「{}」启动方案", parent.name)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(pal.ink_muted)
+                    .child("按 ← 或 Esc 返回"),
+            )
+            .into_any_element()
+    }
+
     fn render_list_layout(
         &self,
         vis: Arc<PickerVisibleSet>,
@@ -1105,16 +1641,18 @@ impl<A: PickerActions> PickerView<A> {
             .flex_col()
             .gap(px(4.));
 
-        if !vis.is_searching {
+        if let Some(parent) = &self.profile_picker_app {
+            list = list.child(self.render_profile_subview_bar(parent, pal, cx));
+        } else if !vis.is_searching {
             let ext_hint = if vis.rec_count == 0 {
                 self.target_ext
                     .as_deref()
-                    .map(|e| format!("暂无 .{e} 专属推荐 · 全部应用"))
+                    .map(|e| format!("暂无 {} 专属推荐 · 全部应用", ext_display_label(e)))
                     .unwrap_or_else(|| "暂无专属推荐 · 全部应用".to_string())
             } else {
                 self.target_ext
                     .as_deref()
-                    .map(|e| format!("为 .{e} 推荐"))
+                    .map(|e| format!("为 {} 推荐", ext_display_label(e)))
                     .unwrap_or_else(|| "推荐应用".to_string())
             };
             let count_label = if self.show_all_apps || vis.rec_count == 0 {
@@ -1166,6 +1704,25 @@ impl<A: PickerActions> PickerView<A> {
                             let app_id = app.id.clone();
                             let app_id_btn = app.id.clone();
                             let shortcut_tag = (i < 9).then(|| format!("Alt+{}", i + 1));
+                            let prof_count = if this.profile_picker_app.is_none() {
+                                this.profiles_for_app(app).len()
+                            } else {
+                                0
+                            };
+                            let app_for_prof = app.clone();
+                            let subtitle = if this.profile_picker_app.is_some() {
+                                if app.id.starts_with("profile:") {
+                                    if app.default_args.is_empty() {
+                                        "自定义启动方案（无额外参数）".to_string()
+                                    } else {
+                                        format!("参数: {}", app.default_args.join(" "))
+                                    }
+                                } else {
+                                    "默认启动方式".to_string()
+                                }
+                            } else {
+                                app.exec_path.to_string_lossy().into_owned()
+                            };
 
                             div()
                                 .id(("list-app", i))
@@ -1243,11 +1800,39 @@ impl<A: PickerActions> PickerView<A> {
                                                 .text_xs()
                                                 .text_color(pal.ink_muted)
                                                 .truncate()
-                                                .child(
-                                                    app.exec_path.to_string_lossy().into_owned(),
-                                                ),
+                                                .child(subtitle),
                                         ),
                                 )
+                                .when(prof_count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .id(("list-prof", i))
+                                            .px(px(7.))
+                                            .py(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(pal.accent_bg)
+                                            .hover(|s| s.opacity(0.82))
+                                            .cursor_pointer()
+                                            .tooltip(|window, cx| {
+                                                pylaios_tooltip(
+                                                    "查看并选择此应用的启动方案（快捷键 →）",
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.accent_text)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.enter_profile_subview(
+                                                    app_for_prof.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(format!("{prof_count} 方案 ▸")),
+                                    )
+                                })
                                 .when_some(shortcut_tag, |el, sc| {
                                     el.child(
                                         div()
@@ -1364,12 +1949,27 @@ impl<A: PickerActions> Render for PickerView<A> {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 if key == "escape" {
-                    window.remove_window();
-                    cx.quit();
+                    if this.profile_picker_app.is_some() {
+                        this.exit_profile_subview(cx);
+                        return;
+                    }
+                    this.dismiss(window, cx);
+                    return;
+                }
+                if key == "left" && this.profile_picker_app.is_some() {
+                    this.exit_profile_subview(cx);
                     return;
                 }
                 let vis = this.visible_apps();
                 if vis.apps.is_empty() {
+                    return;
+                }
+                if key == "right"
+                    && this.profile_picker_app.is_none()
+                    && let Some(app) = vis.apps.get(this.selected_idx)
+                    && !this.profiles_for_app(app).is_empty()
+                {
+                    this.enter_profile_subview(app.clone(), cx);
                     return;
                 }
                 if ev.keystroke.modifiers.alt
@@ -1415,10 +2015,10 @@ impl<A: PickerActions> Render for PickerView<A> {
                     .gap(px(12.))
                     .with_animation(
                         "picker-window-enter",
-                        Animation::new(Duration::from_millis(200))
+                        Animation::new(Duration::from_millis(90))
                             .with_easing(ease_out_cubic)
                             .with_max_fps(60.0),
-                        |el, t| el.opacity(t),
+                        |el, t| el.opacity(0.72 + 0.28 * t),
                     )
                     // 目标文件信息条（左侧可拖拽，右侧“样式设置” + 自定义关闭按钮）
                     .child(
@@ -1487,7 +2087,7 @@ impl<A: PickerActions> Render for PickerView<A> {
                                                                 .border_color(pal.border)
                                                                 .text_size(px(10.5))
                                                                 .text_color(pal.ink_secondary)
-                                                                .child(format!(".{ext}")),
+                                                                .child(ext_display_label(&ext)),
                                                         )
                                                     }),
                                             )
@@ -1576,10 +2176,9 @@ impl<A: PickerActions> Render for PickerView<A> {
                                             .tooltip(|window, cx| {
                                                 pylaios_tooltip("关闭选择器 (Esc)", window, cx)
                                             })
-                                            .on_click(|_, window, cx| {
-                                                window.remove_window();
-                                                cx.quit();
-                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.dismiss(window, cx);
+                                            }))
                                             .child(lucide_icon_hover(
                                                 LucideIcon::X,
                                                 14.5,
@@ -1630,6 +2229,8 @@ impl<A: PickerActions> Render for PickerView<A> {
                             .text_color(pal.ink_muted)
                             .child("没有匹配的应用，试试清空搜索词或打开管理面板添加应用")
                             .into_any_element()
+                    } else if self.profile_picker_app.is_some() {
+                        self.render_list_layout(vis.clone(), pal, cx)
                     } else {
                         match self.layout {
                             PickerLayout::Pie => self.render_pie_layout(&vis, pal, cx),
@@ -1674,11 +2275,11 @@ impl<A: PickerActions> Render for PickerView<A> {
                                                 })
                                                 .cursor_pointer()
                                                 .tooltip({
-                                                    let ext = ext.clone();
+                                                    let label = ext_display_label(&ext);
                                                     move |window, cx| {
                                                         pylaios_tooltip(
                                                             format!(
-                                                                "保存后此类 .{ext} 文件下次将直接用所选应用打开"
+                                                                "保存后此类 {label} 下次将直接用所选应用打开"
                                                             ),
                                                             window,
                                                             cx,
@@ -1709,7 +2310,10 @@ impl<A: PickerActions> Render for PickerView<A> {
                                                         } else {
                                                             pal.ink_secondary
                                                         })
-                                                        .child(format!("记住 .{ext}")),
+                                                        .child(format!(
+                                                            "记住 {}",
+                                                            ext_display_label(&ext)
+                                                        )),
                                                 ),
                                         )
                                     })
@@ -1823,8 +2427,7 @@ impl<A: PickerActions> Render for PickerView<A> {
                                                     this.error_banner = Some(err);
                                                     cx.notify();
                                                 } else {
-                                                    window.remove_window();
-                                                    cx.quit();
+                                                    this.dismiss(window, cx);
                                                 }
                                             }))
                                             .child("系统默认方式"),
@@ -1835,7 +2438,7 @@ impl<A: PickerActions> Render for PickerView<A> {
     }
 }
 
-/// 启动 GPUI 选择器窗口。
+/// 启动 GPUI 选择器独立浮层窗口（回退模式：当预热宿主未运行时使用）。
 pub fn run_picker_window<A: PickerActions>(init: PickerInit, actions: A) -> Result<(), String> {
     let theme = match std::env::var("PYLAIOS_TEST_THEME")
         .unwrap_or_default()
@@ -1864,14 +2467,100 @@ pub fn run_picker_window<A: PickerActions>(init: PickerInit, actions: A) -> Resu
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_min_size: Some(size(px(520.), px(440.))),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Opaque,
                 ..Default::default()
             };
 
             let pair = init_cell.borrow_mut().take();
             gpui_kit::open_window(opts, cx, move |window, cx| {
                 let (init, actions) = pair.expect("picker init taken once");
-                cx.new(|cx| PickerView::new(init, actions, window, cx))
+                cx.new(|cx| PickerView::new(init, actions, false, true, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+    Ok(())
+}
+
+/// 启动常驻预热 GPUI 选择器宿主：提前完成 Direct3D/DirectWrite/图标缓存初始化并隐藏待命，
+/// 收到 `PickerHostCommand::Show` 后原位刷新数据并毫秒级弹出。
+pub fn run_picker_host_window<A: PickerActions + Send>(
+    initial_init: PickerInit,
+    initial_actions: A,
+    cmd_rx: Receiver<PickerHostCommand<A>>,
+) -> Result<(), String> {
+    let theme = initial_init.theme;
+    let init_cell = std::cell::RefCell::new(Some((initial_init, initial_actions, cmd_rx)));
+
+    gpui_kit::application()
+        .with_assets(PylaiosAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(false);
+            apply_pylaios_theme(theme, cx);
+
+            let bounds = Bounds::centered(None, size(px(624.), px(540.)), cx);
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Pylaios — 选择打开方式".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            };
+
+            let triple = init_cell.borrow_mut().take();
+            gpui_kit::open_window(opts, cx, move |window, cx| {
+                let (init, actions, cmd_rx) = triple.expect("picker host init taken once");
+                let view = cx.new(|cx| PickerView::new(init, actions, true, false, window, cx));
+                let weak_view = view.downgrade();
+                let window_handle = window.window_handle();
+
+                cx.spawn(async move |cx| {
+                    let mut rx = cmd_rx;
+                    loop {
+                        let (next_rx, cmd) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let cmd = rx.recv().ok();
+                                (rx, cmd)
+                            })
+                            .await;
+                        rx = next_rx;
+                        match cmd {
+                            Some(PickerHostCommand::Show(next_init, next_actions)) => {
+                                let _ = cx.update_window(window_handle, |_, window, cx| {
+                                    let _ = weak_view.update(cx, |v, cx| {
+                                        v.reconfigure(*next_init, next_actions, window, cx);
+                                    });
+                                });
+                            }
+                            Some(PickerHostCommand::Shutdown) | None => {
+                                let _ = cx.update_window(window_handle, |_, window, cx| {
+                                    window.remove_window();
+                                    cx.quit();
+                                });
+                                break;
+                            }
+                        }
+                    }
+                })
+                .detach();
+
+                view
             })
             .detach_and_log_err(cx);
         });
@@ -1898,8 +2587,49 @@ mod tests {
             icon_location: None,
             aliases: Vec::new(),
             hidden: false,
+            category: "其他".into(),
+            category_manual: false,
             updated_at: 0,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn explicit_candidates_are_not_truncated_to_six() {
+        let apps: Vec<_> = (0..9)
+            .map(|i| mock_app(&format!("app:{i}"), "App", "app.exe"))
+            .collect();
+        let pinned = apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        let ctx = RecommendContext {
+            target_ext: None,
+            file_peek: None,
+            pinned_candidates: &pinned,
+            history_scores: &HashMap::new(),
+            win_recommended_names: &[],
+            win_recommended_paths: &[],
+            win_perceived_type: None,
+        };
+        assert_eq!(score_and_partition_apps(&apps, &ctx).0.len(), 9);
+    }
+
+    #[::core::prelude::v1::test]
+    fn category_bonus_only_on_cold_start_below_explicit_rules() {
+        let mut custom = mock_app("app:custom", "Alpha", "alpha.exe");
+        custom.category = "代码与文本/编辑器".into();
+        let apps = [custom, mock_app("app:pin", "Beta", "beta.exe")];
+        let mut ctx = RecommendContext {
+            target_ext: Some("rs"),
+            file_peek: None,
+            pinned_candidates: &["app:pin".into()],
+            history_scores: &HashMap::new(),
+            win_recommended_names: &[],
+            win_recommended_paths: &[],
+            win_perceived_type: None,
+        };
+        let (rec, _) = score_and_partition_apps(&apps, &ctx);
+        assert_eq!(rec, [apps[1].clone(), apps[0].clone()]);
+        let hist = HashMap::from([("app:pin".to_string(), 1.0)]);
+        ctx.history_scores = &hist;
+        assert_eq!(score_and_partition_apps(&apps, &ctx).0.len(), 1);
     }
 
     #[::core::prelude::v1::test]
@@ -1998,5 +2728,35 @@ mod tests {
         );
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].name, "Cursor");
+    }
+
+    #[::core::prelude::v1::test]
+    fn folder_pseudo_ext_labels_and_recommends_directory_tools() {
+        assert_eq!(ext_display_label("folder"), "文件夹");
+        assert_eq!(ext_display_label("rs"), ".rs");
+        assert_eq!(
+            classify_file_category("folder", None, None),
+            FileCategory::Directory
+        );
+
+        let apps = vec![
+            mock_app("app:wt", "Windows Terminal", r"C:\Apps\wt.exe"),
+            mock_app("app:vlc", "VLC Media Player", r"C:\Apps\vlc.exe"),
+        ];
+        let empty_hist = HashMap::new();
+        let (rec, _) = score_and_partition_apps(
+            &apps,
+            &RecommendContext {
+                target_ext: Some("folder"),
+                file_peek: None,
+                pinned_candidates: &[],
+                history_scores: &empty_hist,
+                win_recommended_paths: &[],
+                win_recommended_names: &[],
+                win_perceived_type: None,
+            },
+        );
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].id, "app:wt");
     }
 }

@@ -43,10 +43,11 @@ const HKCU_UNKNOWN_VERB_CMD_KEYS: [&str; 4] = [
     HKCU_UNKNOWN_INVOKE_DEFAULT_CMD_KEY,
 ];
 
-/// 构造 `HKCU\Software\Classes\Unknown\shell\<verb>\command` 默认命令行：`"<exe>" pick "%1"`。
+/// 构造 `HKCU\Software\Classes\Unknown\shell\<verb>\command` 默认命令行：`"<exe>" route "%1"`。
 /// 在 Windows 11 24H2 上，系统 CLSID `{e44e9428-...}` 绑定了 HKLM AppID (`RunAs = Interactive User`)，
 /// `DcomLaunch` 会忽略 HKCU CLSID 覆盖；通过在 HKCU 覆盖 `Unknown\shell\openas\command` 与 `Open\command`
-/// 并将 `DelegateExecute` 置空以遮蔽 HKLM 的 `DelegateExecute`，可无需管理员权限直接接管未关联文件。
+/// 并将 `DelegateExecute` 置空以遮蔽 HKLM 的 `DelegateExecute`，可无需管理员权限直接接管未关联文件，
+/// 并经过意图路由引擎（`route`）评估所有文件路由规则。
 pub fn build_unknown_shell_command(exe_path: &Path) -> Result<String, BridgeError> {
     if !exe_path.is_absolute() {
         return Err(BridgeError::InvalidExePath);
@@ -55,30 +56,49 @@ pub fn build_unknown_shell_command(exe_path: &Path) -> Result<String, BridgeErro
     if raw.is_empty() || raw.contains('"') || raw.contains('\0') {
         return Err(BridgeError::InvalidExePath);
     }
-    Ok(format!("\"{raw}\" pick \"%1\""))
+    Ok(format!("\"{raw}\" route \"%1\""))
 }
 
-/// 严格解析 `Unknown\shell\<verb>\command` 默认命令行：`"<绝对路径>" pick "%1"`。
-pub fn parse_unknown_shell_command(raw: &str) -> Option<PathBuf> {
+/// 严格解析 `Unknown\shell\<verb>\command` 默认命令行：
+/// 支持当前标准格式 `"<绝对路径>" route "%1"` 与旧版 `"<绝对路径>" pick "%1"`，
+/// 返回 `(exe_path, is_current_route)` 以便检测升级与安全清理。
+fn parse_unknown_shell_command_detailed(raw: &str) -> Option<(PathBuf, bool)> {
     let trimmed = raw.trim();
     let rest = trimmed.strip_prefix('"')?;
     let end_quote = rest.find('"')?;
     let exe_str = &rest[..end_quote];
     let after_quote = rest[end_quote + 1..].trim();
-    if exe_str.is_empty() || after_quote != "pick \"%1\"" {
+    let is_route = match after_quote {
+        "route \"%1\"" => true,
+        "pick \"%1\"" => false,
+        _ => return None,
+    };
+    if exe_str.is_empty() {
         return None;
     }
     let exe = PathBuf::from(exe_str);
     if !exe.is_absolute() {
         return None;
     }
-    Some(exe)
+    Some((exe, is_route))
 }
 
-fn is_pylaios_unknown_shell_command(raw: &str, expected_exe: Option<&Path>) -> bool {
-    let Some(parsed_exe) = parse_unknown_shell_command(raw) else {
+/// 严格解析 `Unknown\shell\<verb>\command` 默认命令行：`"<绝对路径>" route "%1"`（兼容旧版 `pick "%1"`）。
+pub fn parse_unknown_shell_command(raw: &str) -> Option<PathBuf> {
+    parse_unknown_shell_command_detailed(raw).map(|(exe, _)| exe)
+}
+
+fn is_pylaios_unknown_shell_command_mode(
+    raw: &str,
+    expected_exe: Option<&Path>,
+    require_route: bool,
+) -> bool {
+    let Some((parsed_exe, is_route)) = parse_unknown_shell_command_detailed(raw) else {
         return false;
     };
+    if require_route && !is_route {
+        return false;
+    }
     let is_pylaios_name = parsed_exe
         .file_name()
         .and_then(|n| n.to_str())
@@ -94,6 +114,11 @@ fn is_pylaios_unknown_shell_command(raw: &str, expected_exe: Option<&Path>) -> b
             .eq_ignore_ascii_case(&rhs.to_string_lossy());
     }
     true
+}
+
+#[cfg(test)]
+fn is_pylaios_unknown_shell_command(raw: &str, expected_exe: Option<&Path>) -> bool {
+    is_pylaios_unknown_shell_command_mode(raw, expected_exe, false)
 }
 
 /// 严格解析 `LocalServer32` 命令行：
@@ -215,6 +240,22 @@ pub fn enable_com_openwith_takeover(exe_path: &Path) -> Result<(), BridgeError> 
     }
 }
 
+/// 若当前用户 HKCU 已注册旧版 Pylaios 未关联文件接管（使用 `pick "%1"`），自动无感升级为 `route "%1"`。
+/// 未启用或属于第三方配置时不做任何修改并返回 `Ok(false)`。
+pub fn upgrade_legacy_com_openwith_takeover(exe_path: &Path) -> Result<bool, BridgeError> {
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        Ok(false)
+    }
+    #[cfg(windows)]
+    {
+        let com_cmd = build_com_local_server_command(exe_path)?;
+        let shell_cmd = build_unknown_shell_command(exe_path)?;
+        win_impl::upgrade_legacy_com_openwith_takeover_win(&com_cmd, &shell_cmd)
+    }
+}
+
 /// 一键移除 Pylaios 在 HKCU 下写入的 COM `LocalServer32` 覆盖，还原 Windows 原生“打开方式”（幂等）。
 /// 若发现当前注册属于第三方程序，则拒绝删除；若 CLSID 键下存在其他无关子键或值，将保留该根键不破坏。
 pub fn disable_com_openwith_takeover() -> Result<(), BridgeError> {
@@ -255,10 +296,11 @@ mod win_impl {
         HKCU_UNKNOWN_VERB_CMD_KEYS,
     };
     use crate::BridgeError;
+    use crate::to_wide_null;
     use std::ffi::{OsString, c_void};
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, SyncSender, TrySendError};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -292,13 +334,6 @@ mod win_impl {
 
     const COM_OPENWITH_CLSID: GUID = GUID::from_u128(0xe44e9428_bdbc_4987_a099_40dc8fd255e7);
     const DISPATCH_QUEUE_CAPACITY: usize = 8;
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
 
     struct HkeyGuard(HKEY);
     impl Drop for HkeyGuard {
@@ -688,10 +723,15 @@ mod win_impl {
         let def_val = read_reg_sz_value(cmd_key, None)?;
         let del_val = read_reg_sz_value(cmd_key, Some("DelegateExecute"))?;
 
-        let def_is_pylaios = match &def_val {
-            None => false,
-            Some(Ok(s)) if s.is_empty() => false,
-            Some(Ok(s)) if super::is_pylaios_unknown_shell_command(s, None) => true,
+        let (def_is_current, def_is_any_pylaios) = match &def_val {
+            None => (false, false),
+            Some(Ok(s)) if s.is_empty() => (false, false),
+            Some(Ok(s)) if super::is_pylaios_unknown_shell_command_mode(s, None, true) => {
+                (true, true)
+            }
+            Some(Ok(s)) if super::is_pylaios_unknown_shell_command_mode(s, None, false) => {
+                (false, true)
+            }
             Some(Ok(other)) => return Ok(ExistingUnknownVerb::ThirdParty(other.clone())),
             Some(Err(ty)) => {
                 return Ok(ExistingUnknownVerb::ThirdParty(format!(
@@ -715,11 +755,37 @@ mod win_impl {
             }
         };
 
-        match (def_is_pylaios, del_is_empty_shadow) {
-            (true, true) => Ok(ExistingUnknownVerb::PylaiosFull),
-            (true, false) | (false, true) => Ok(ExistingUnknownVerb::PylaiosPartial),
-            (false, false) => Ok(ExistingUnknownVerb::Absent),
+        match (def_is_current, def_is_any_pylaios, del_is_empty_shadow) {
+            (true, _, true) => Ok(ExistingUnknownVerb::PylaiosFull),
+            (false, false, false) => Ok(ExistingUnknownVerb::Absent),
+            _ => Ok(ExistingUnknownVerb::PylaiosPartial),
         }
+    }
+
+    pub(super) fn upgrade_legacy_com_openwith_takeover_win(
+        com_cmd: &str,
+        shell_cmd: &str,
+    ) -> Result<bool, BridgeError> {
+        let mut any_pylaios = false;
+        let mut any_legacy_partial = false;
+        for key in HKCU_UNKNOWN_VERB_CMD_KEYS {
+            match inspect_existing_unknown_verb(key)? {
+                ExistingUnknownVerb::PylaiosFull => any_pylaios = true,
+                ExistingUnknownVerb::PylaiosPartial => {
+                    any_pylaios = true;
+                    any_legacy_partial = true;
+                }
+                // 部分旧版可能只写入部分动词键：只要已有 Pylaios 接管迹且无第三方冲突，
+                // 就补齐其余动词键；完全没有 Pylaios 痕迹时绝不自动开启接管。
+                ExistingUnknownVerb::Absent => {}
+                ExistingUnknownVerb::ThirdParty(_) => return Ok(false),
+            }
+        }
+        if !any_pylaios || !any_legacy_partial {
+            return Ok(false);
+        }
+        enable_com_openwith_takeover_win(com_cmd, shell_cmd)?;
+        Ok(true)
     }
 
     pub(super) fn is_com_openwith_enabled_win() -> Result<bool, BridgeError> {
@@ -1100,9 +1166,22 @@ mod win_impl {
 
         // 独立工作线程异步执行 IPC 转发或回退拉起，绝不阻塞 STA COM 消息循环与 Explorer 调用
         let (dispatch_tx, dispatch_rx) = mpsc::sync_channel::<Vec<PathBuf>>(DISPATCH_QUEUE_CAPACITY);
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop_thread = Arc::clone(&worker_stop);
         let worker = std::thread::spawn(move || {
-            while let Ok(files) = dispatch_rx.recv() {
-                on_files(files);
+            loop {
+                if worker_stop_thread.load(Ordering::Acquire) {
+                    // 停止后先排空已入队任务再退出，不依赖所有 sender 被释放。
+                    while let Ok(files) = dispatch_rx.try_recv() {
+                        on_files(files);
+                    }
+                    break;
+                }
+                match dispatch_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(files) => on_files(files),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         });
 
@@ -1180,9 +1259,10 @@ mod win_impl {
             }
         }
 
-        // 先注销类工厂并释放其持有的 dispatch_tx，使工作线程排空所有已入队派发后优雅退出
+        // 先注销类工厂并释放其持有的 dispatch_tx，再通知工作线程排空队列后退出
         drop(reg_guard);
         drop(factory_unk);
+        worker_stop.store(true, Ordering::Release);
         if let Err(payload) = worker.join() {
             eprintln!("[Pylaios COM] 派发工作线程异常 panic: {payload:?}");
         }
@@ -1225,14 +1305,19 @@ mod tests {
         let cmd =
             build_unknown_shell_command(Path::new(r"C:\Program Files\Pylaios\pylaios.exe"))
                 .unwrap();
-        assert_eq!(cmd, r#""C:\Program Files\Pylaios\pylaios.exe" pick "%1""#);
+        assert_eq!(cmd, r#""C:\Program Files\Pylaios\pylaios.exe" route "%1""#);
         assert!(is_pylaios_unknown_shell_command(&cmd, None));
+        assert!(is_pylaios_unknown_shell_command_mode(&cmd, None, true));
+        // 兼容识别旧版 pick 命令以便无感升级与卸载，但 require_route 严格返回 false
+        let legacy = r#""C:\Program Files\Pylaios\pylaios.exe" pick "%1""#;
+        assert!(is_pylaios_unknown_shell_command(legacy, None));
+        assert!(!is_pylaios_unknown_shell_command_mode(legacy, None, true));
         assert!(!is_pylaios_unknown_shell_command(
-            r#""C:\OtherApp\tool.exe" pick "%1""#,
+            r#""C:\OtherApp\tool.exe" route "%1""#,
             None
         ));
         assert!(!is_pylaios_unknown_shell_command(
-            r#""C:\Program Files\Pylaios\pylaios.exe" pick "%1" --extra"#,
+            r#""C:\Program Files\Pylaios\pylaios.exe" route "%1" --extra"#,
             None
         ));
         assert!(build_unknown_shell_command(Path::new("relative\\pylaios.exe")).is_err());

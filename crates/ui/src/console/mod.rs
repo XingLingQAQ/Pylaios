@@ -1,5 +1,6 @@
 mod app_editors;
 mod apps_page;
+mod categories;
 mod history_page;
 mod rule_editors;
 mod rules_page;
@@ -9,8 +10,8 @@ mod sidebar;
 use crate::build_monogram;
 use crate::theme::{
     Palette, PylaiosAssets, apply_pylaios_theme, cached_icons_into_images, detect_system_dark_mode,
-    ease_out_back, ease_out_cubic, format_unix_relative, lucide_icon, lucide_icon_hover,
-    lucide_icon_spin, palette, pylaios_tooltip,
+    ease_out_back, ease_out_cubic, format_unix_relative, load_brand_icon, lucide_icon,
+    lucide_icon_hover, lucide_icon_spin, palette, pylaios_tooltip,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -21,6 +22,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use pylaios_core::PylaiosConfig;
+use pylaios_core::category::{self, CategoryChange};
 use pylaios_core::{
     AppEntry, AppSourceKind, CustomScanDir, DiscoveryConfig, LaunchProfile, ModifierConfig,
     MultiFileStrategy, PickerLayout, RoutingRule, RuleAction, ThemeMode, UrlRule, WindowPosition,
@@ -101,6 +104,7 @@ pub enum ConsoleBgEvent {
 
 /// 管理后台启动所需的全部初始数据快照。
 pub struct ConsoleInit {
+    pub custom_categories: Vec<String>,
     pub apps: Vec<AppEntry>,
     pub rules: Vec<RoutingRule>,
     pub url_rules: Vec<UrlRule>,
@@ -127,6 +131,7 @@ pub struct ConsoleInit {
 
 /// 手动添加应用表单提交载荷。
 pub struct NewAppInput {
+    pub category: String,
     pub name: String,
     pub exec_path: String,
     pub default_args_raw: String,
@@ -136,6 +141,7 @@ pub struct NewAppInput {
 
 /// 完整编辑应用表单提交载荷。
 pub struct EditAppInput {
+    pub category: String,
     pub app_id: String,
     pub name: String,
     pub exec_path: String,
@@ -144,6 +150,13 @@ pub struct EditAppInput {
     pub aliases_csv: String,
 }
 
+/// `update_app` 返回更新后的应用列表、新提取的图标与（可能随 ID 迁移改写过的）启动方案表。
+pub type UpdateAppOutcome = (
+    Vec<AppEntry>,
+    HashMap<String, CachedIcon>,
+    BTreeMap<String, LaunchProfile>,
+);
+
 /// 管理后台与后端（SQLite / TOML / Win32 注册表）之间的真实操作接口。
 pub trait ConsoleActions: 'static {
     fn start_initial_icon_load(&mut self) -> Option<Receiver<ConsoleBgEvent>>;
@@ -151,15 +164,16 @@ pub trait ConsoleActions: 'static {
     fn open_picker_now(&mut self) -> Result<(), String>;
 
     // 应用库 & 启动方案
+    fn change_category(
+        &mut self,
+        change: CategoryChange,
+    ) -> Result<(PylaiosConfig, Vec<AppEntry>), String>;
     fn set_app_hidden(&mut self, app_id: &str, hidden: bool) -> Result<(), String>;
     fn add_manual_app(
         &mut self,
         input: NewAppInput,
     ) -> Result<(Vec<AppEntry>, HashMap<String, CachedIcon>), String>;
-    fn update_app(
-        &mut self,
-        input: EditAppInput,
-    ) -> Result<(Vec<AppEntry>, HashMap<String, CachedIcon>), String>;
+    fn update_app(&mut self, input: EditAppInput) -> Result<UpdateAppOutcome, String>;
     fn delete_manual_app(&mut self, app_id: &str) -> Result<Vec<AppEntry>, String>;
     fn launch_app_directly(
         &mut self,
@@ -218,13 +232,17 @@ pub trait ConsoleActions: 'static {
     fn select_theme(&mut self, mode: ThemeMode) -> Result<(), String>;
     fn select_layout(&mut self, layout: PickerLayout) -> Result<(), String>;
     fn select_window_pos(&mut self, pos: WindowPosition) -> Result<(), String>;
-    fn update_active_profile(&mut self, profile: &str) -> Result<(), String>;
-    fn update_hotkey(&mut self, hotkey: &str) -> Result<(), String>;
-    fn update_history_days(&mut self, days: u32) -> Result<(), String>;
+    /// 单次原子保存快捷键、活跃场景、历史保留天数与修饰键设置。
+    fn save_shortcut_settings(
+        &mut self,
+        hotkey: &str,
+        active_profile: &str,
+        history_days: u32,
+        modifiers: ModifierConfig,
+    ) -> Result<(), String>;
     fn toggle_quick_preview(&mut self, enabled: bool) -> Result<(), String>;
     fn toggle_autostart(&mut self, enabled: bool) -> Result<bool, (bool, String)>;
     fn toggle_incognito(&mut self, enabled: bool) -> Result<(), String>;
-    fn update_modifiers(&mut self, modifiers: ModifierConfig) -> Result<(), String>;
     fn update_discovery(&mut self, discovery: DiscoveryConfig) -> Result<(), String>;
 }
 
@@ -245,11 +263,17 @@ struct RuleEditorDraft {
     file_count: Entity<InputState>,
     proc_running: Entity<InputState>,
     mime_prefix: Entity<InputState>,
+    zone_id_enabled: bool,
+    targets: TargetDraft,
+}
+
+#[derive(Clone)]
+struct TargetDraft {
     app_filter: Entity<InputState>,
     action: RuleAction,
-    zone_id_enabled: bool,
     selected_target: Option<String>,
     selected_candidates: Vec<String>,
+    page: usize,
 }
 
 #[derive(Clone)]
@@ -259,14 +283,18 @@ struct UrlRuleEditorDraft {
     name: Entity<InputState>,
     host_glob: Entity<InputState>,
     strip_params: Entity<InputState>,
-    app_filter: Entity<InputState>,
-    action: RuleAction,
-    selected_target: Option<String>,
-    selected_candidates: Vec<String>,
+    targets: TargetDraft,
+}
+
+#[derive(Clone)]
+struct CategoryDraft {
+    input: Entity<InputState>,
+    editing: Option<String>,
 }
 
 #[derive(Clone)]
 struct AppAddDraft {
+    category: Entity<InputState>,
     name: Entity<InputState>,
     exec_path: Entity<InputState>,
     default_args: Entity<InputState>,
@@ -276,13 +304,15 @@ struct AppAddDraft {
 
 #[derive(Clone)]
 struct AppEditDraft {
+    category: Entity<InputState>,
     app_id: String,
     name: Entity<InputState>,
     exec_path: Entity<InputState>,
     default_args: Entity<InputState>,
     working_dir: Entity<InputState>,
     aliases: Entity<InputState>,
-    // 新增启动方案子表单
+    // 新增 / 编辑启动方案子表单
+    editing_profile_key: Option<String>,
     prof_label: Entity<InputState>,
     prof_args: Entity<InputState>,
     prof_cwd: Entity<InputState>,
@@ -295,6 +325,8 @@ struct ConsoleView<A: ConsoleActions> {
     active_tab: ConsoleTab,
     rules_subtab: RulesSubTab,
 
+    /// 与可执行文件/安装包一致的 Pylaios 真实品牌图标（加载失败时回退线性图标）。
+    brand_icon: Option<Arc<RenderImage>>,
     apps: Vec<AppEntry>,
     icons: HashMap<String, Arc<RenderImage>>,
     rules: Vec<RoutingRule>,
@@ -327,6 +359,10 @@ struct ConsoleView<A: ConsoleActions> {
     app_search_input: Entity<InputState>,
     app_search: String,
     app_filter: AppFilter,
+    custom_categories: Vec<String>,
+    category_filter: Option<String>,
+    category_draft: Option<CategoryDraft>,
+    target_subscription: Option<Subscription>,
     app_view_mode: AppViewMode,
 
     history_search_input: Entity<InputState>,
@@ -338,7 +374,6 @@ struct ConsoleView<A: ConsoleActions> {
     profile_input: Entity<InputState>,
     history_days_input: Entity<InputState>,
     mod_force_input: Entity<InputState>,
-    mod_secondary_input: Entity<InputState>,
     mod_elevate_input: Entity<InputState>,
     ignore_patterns_input: Entity<InputState>,
 
@@ -366,20 +401,11 @@ fn split_csv(raw: &str) -> Vec<String> {
 }
 
 fn action_label(action: RuleAction) -> &'static str {
-    match action {
-        RuleAction::Open => "静默直开",
-        RuleAction::FilterPicker => "筛选选择器",
-        RuleAction::PinPicker => "置顶候选",
-        RuleAction::BlockWarn => "安全警告拦截",
-    }
+    action.label()
 }
 
 fn multi_file_label(mf: MultiFileStrategy) -> &'static str {
-    match mf {
-        MultiFileStrategy::Merge => "合并参数",
-        MultiFileStrategy::Separate => "逐个打开",
-        MultiFileStrategy::M3u8 => "M3U8 列表",
-    }
+    mf.label()
 }
 
 fn shell_quote_args(args: &[String]) -> String {
@@ -426,11 +452,6 @@ impl<A: ConsoleActions> ConsoleView<A> {
             InputState::new(window, cx)
                 .placeholder("如 Shift")
                 .default_value(init.modifiers.force_picker.clone())
-        });
-        let mod_secondary_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("如 Alt")
-                .default_value(init.modifiers.secondary_edit.clone())
         });
         let mod_elevate_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -487,6 +508,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
             actions,
             active_tab: initial_tab,
             rules_subtab: RulesSubTab::Files,
+            brand_icon: load_brand_icon(),
             apps: init.apps,
             icons: HashMap::new(),
             rules: init.rules,
@@ -515,6 +537,10 @@ impl<A: ConsoleActions> ConsoleView<A> {
             app_search_input,
             app_search: String::new(),
             app_filter: AppFilter::All,
+            custom_categories: init.custom_categories,
+            category_filter: None,
+            category_draft: None,
+            target_subscription: None,
             app_view_mode: AppViewMode::List,
             history_search_input,
             history_search: String::new(),
@@ -523,7 +549,6 @@ impl<A: ConsoleActions> ConsoleView<A> {
             profile_input,
             history_days_input,
             mod_force_input,
-            mod_secondary_input,
             mod_elevate_input,
             ignore_patterns_input,
             rule_draft: None,
@@ -697,22 +722,64 @@ impl<A: ConsoleActions> ConsoleView<A> {
 
     fn resolve_target_display(&self, raw: &str) -> (String, Option<Arc<RenderImage>>) {
         let trimmed = raw.trim();
-        let stripped = trimmed
-            .strip_prefix("app:")
-            .or_else(|| trimmed.strip_prefix("profile:"))
-            .unwrap_or(trimmed);
-        if let Some(prof) = self.profiles.get(stripped) {
-            let icon = self.icons.get(&prof.app_id).cloned();
-            return (format!("{} [方案]", prof.label), icon);
+        if let Some(path) = trimmed.strip_prefix("category:") {
+            return (format!("[分类] {path}"), None);
+        }
+        if let Some(key) = trimmed.strip_prefix("profile:") {
+            return match self.profiles.get(key) {
+                Some(prof) => (
+                    format!("[方案] {}", prof.label),
+                    self.icons.get(&prof.app_id).cloned(),
+                ),
+                None => (format!("[方案] {key}"), None),
+            };
         }
         if let Some(app) = self
             .apps
             .iter()
-            .find(|a| a.id == stripped || a.id == trimmed || a.name.eq_ignore_ascii_case(stripped))
+            .find(|a| a.matches_id(trimmed))
+            .or_else(|| self.apps.iter().find(|a| a.matches_name(trimmed)))
         {
             return (app.name.clone(), self.icons.get(&app.id).cloned());
         }
         (trimmed.to_string(), None)
+    }
+
+    /// 渲染 Pylaios 品牌徽标：优先使用内嵌真实软件图标，加载失败时退回默认 Wand 线性图标。
+    pub(super) fn render_brand_icon_badge(
+        &self,
+        size: f32,
+        fallback_glyph_px: f32,
+        pal: Palette,
+    ) -> AnyElement {
+        let radius = (size * 0.30).min(10.0);
+        if let Some(icon) = self.brand_icon.clone() {
+            div()
+                .size(px(size))
+                .rounded(px(radius))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(img(icon).size(px(size)).rounded(px(radius)))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(size))
+                .rounded(px(radius))
+                .bg(pal.primary_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(lucide_icon(
+                    LucideIcon::Wand,
+                    fallback_glyph_px,
+                    pal.primary_fg,
+                ))
+                .into_any_element()
+        }
     }
 
     fn render_app_icon_box(&self, app_id: &str, name: &str, size: f32, pal: Palette) -> AnyElement {
@@ -751,7 +818,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
     }
 
     pub(super) fn has_active_subpage(&self) -> bool {
-        self.rule_draft.is_some()
+        self.category_draft.is_some()
+            || self.rule_draft.is_some()
             || self.url_rule_draft.is_some()
             || self.app_add_draft.is_some()
             || self.app_edit_draft.is_some()
@@ -759,6 +827,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
 
     pub(super) fn close_active_drawer(&mut self, cx: &mut Context<Self>) {
         let had = self.has_active_subpage();
+        self.category_draft = None;
+        self.target_subscription = None;
         self.rule_draft = None;
         self.url_rule_draft = None;
         self.app_add_draft = None;
@@ -778,7 +848,12 @@ impl<A: ConsoleActions> ConsoleView<A> {
             &'static str,
             AnyElement,
             AnyElement,
-        ) = if let Some(draft) = self.app_edit_draft.as_ref() {
+        ) = if let Some(draft) = self.category_draft.as_ref() {
+            ("返回应用库", "管理分类".into(), "输入主分类或主分类/子分支，内置主分类不可删除或重命名。",
+             self.render_category_manager(draft, pal, cx),
+             Button::new("save-category").primary().label(if draft.editing.is_some() { "保存重命名" } else { "新建分类" })
+                .on_click(cx.listener(|this, _, window, cx| this.commit_category(false, window, cx))).into_any_element())
+        } else if let Some(draft) = self.app_edit_draft.as_ref() {
             let app_opt = self.apps.iter().find(|a| a.id == draft.app_id);
             let title = app_opt
                 .map(|a| format!("编辑应用 · {}", a.name))
@@ -1110,20 +1185,7 @@ impl<A: ConsoleActions> Render for ConsoleView<A> {
                                     window.start_window_move();
                                 }
                             })
-                            .child(
-                                div()
-                                    .size(px(20.))
-                                    .rounded(px(6.))
-                                    .bg(pal.primary_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.primary_fg)
-                                    .child("P"),
-                            )
+                            .child(self.render_brand_icon_badge(20.0, 11.5, pal))
                             .child(
                                 div()
                                     .text_size(px(12.5))
@@ -1294,6 +1356,9 @@ impl<A: ConsoleActions> Render for ConsoleView<A> {
                         div()
                             .relative()
                             .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex_col()
                             .min_w_0()
                             .h_full()
                             .bg(pal.page_bg)
@@ -1325,6 +1390,9 @@ impl<A: ConsoleActions> Render for ConsoleView<A> {
                                     .min_w_0()
                                     .h_full()
                                     .flex()
+                                    .flex_col()
+                                    .min_h_0()
+                                    .w_full()
                                     .child(page)
                                     .with_animation(
                                         ("page-enter", self.page_anim_seq & 1),

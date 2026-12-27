@@ -28,7 +28,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
             AppFilter::WithProfiles => !app.hidden && profile_counts.contains_key(&app.id),
             AppFilter::Hidden => app.hidden,
         };
-        let visible: Vec<usize> = if q.is_empty() {
+        let mut visible: Vec<usize> = if q.is_empty() {
             self.apps
                 .iter()
                 .enumerate()
@@ -36,14 +36,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .map(|(index, _)| index)
                 .collect()
         } else {
-            let pool: Vec<AppEntry> = self
-                .apps
-                .iter()
-                .filter(|app| matches_filter(app))
-                .cloned()
-                .collect();
-            let matched_ids: std::collections::HashSet<String> = fuzzy_search_apps(&pool, q)
+            let matched_ids: std::collections::HashSet<String> = fuzzy_search_apps(&self.apps, q)
                 .into_iter()
+                .filter(|hit| matches_filter(hit.app))
                 .map(|m| m.app.id.clone())
                 .collect();
             self.apps
@@ -53,6 +48,10 @@ impl<A: ConsoleActions> ConsoleView<A> {
                 .map(|(index, _)| index)
                 .collect()
         };
+        let category_bar = self.render_category_bar(&visible, pal, cx);
+        if let Some(filter) = &self.category_filter {
+            visible.retain(|&i| category::contains(filter, &self.apps[i].category));
+        }
         let list_indices = visible.clone();
         let list_profile_counts = profile_counts.clone();
         let grid_indices = visible.clone();
@@ -61,12 +60,14 @@ impl<A: ConsoleActions> ConsoleView<A> {
         div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
+            .w_full()
             .h_full()
             .px(px(32.))
             .py(px(26.))
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(13.))
             // 顶部标题与主操作按钮（对齐 React 原型）
             .child(
                 div()
@@ -380,6 +381,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             ),
                     ),
             )
+            .child(category_bar)
             // 应用列表 / 卡片网格区（筛选或视图切换带平滑淡入上浮动画）
             .child(
                 div()
@@ -473,6 +475,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                                                     .truncate()
                                                                     .child(app.name.clone()),
                                                             )
+                                                            .child(categories::category_tag(&app.category, pal))
                                                             .when(
                                                                 app.source == AppSourceKind::Manual,
                                                                 |el| {
@@ -773,6 +776,8 @@ impl<A: ConsoleActions> ConsoleView<A> {
                                             .items_center()
                                             .justify_end()
                                             .gap(px(6.))
+                                            .child(categories::category_tag(&app.category, pal))
+                                            .child(div().flex_1())
                                             .child(
                                                 div()
                                                     .id(("app-card-run", i))

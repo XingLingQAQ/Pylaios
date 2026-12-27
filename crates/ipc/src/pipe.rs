@@ -42,6 +42,18 @@ pub fn default_pipe_name() -> Result<String, IpcError> {
     Ok(format!(r"\\.\pipe\pylaios-ipc-{sid}"))
 }
 
+/// 生成当前用户 SID 隔离的预热选择器宿主 Named Pipe 路径：`\\.\pipe\pylaios-picker-<sid>`。
+#[cfg(windows)]
+pub fn picker_host_pipe_name() -> Result<String, IpcError> {
+    let sid = current_user_sid_string()?;
+    Ok(format!(r"\\.\pipe\pylaios-picker-{sid}"))
+}
+
+#[cfg(not(windows))]
+pub fn picker_host_pipe_name() -> Result<String, IpcError> {
+    Err(IpcError::UnsupportedPlatform)
+}
+
 #[cfg(not(windows))]
 pub fn default_pipe_name() -> Result<String, IpcError> {
     Err(IpcError::UnsupportedPlatform)

@@ -3,6 +3,7 @@ use thiserror::Error;
 
 const FILE_SHELL_KEY: &str = r"Software\Classes\*\shell\Pylaios";
 const DIR_SHELL_KEY: &str = r"Software\Classes\Directory\shell\Pylaios";
+const DIR_BG_SHELL_KEY: &str = r"Software\Classes\Directory\Background\shell\Pylaios";
 const MENU_LABEL: &str = "使用 Pylaios 打开";
 const MULTI_SELECT_MODEL_SINGLE: &str = "Single";
 
@@ -42,36 +43,76 @@ struct MenuKeySnapshot {
     command: Option<RawRegValue>,
 }
 
-fn build_menu_command(exe_path: &Path) -> Result<(String, String), MenuError> {
+fn build_menu_command_with_arg(exe_path: &Path, arg: &str) -> Result<(String, String), MenuError> {
     let exe_str = exe_path.to_str().ok_or(MenuError::NonUtf8ExePath)?;
     if exe_str.is_empty() || exe_str.contains('"') || exe_str.contains('\0') {
         return Err(MenuError::InvalidExePath);
     }
-    let command = format!("\"{exe_str}\" pick \"%1\"");
+    let command = format!("\"{exe_str}\" route \"{arg}\"");
     let icon = format!("\"{exe_str}\",0");
     Ok((command, icon))
 }
 
-/// 完整验证当前用户 HKCU 下的文件与目录两个右键键及其值是否均与当前 exe 一致。
+/// 若当前用户 HKCU 已安装旧版右键菜单（命令仍为 `pick "%1"`），自动无感升级为 `route "%1"` / `route "%V"`。
+#[cfg(windows)]
+pub fn upgrade_legacy_classic_menu(exe_path: &Path) -> Result<bool, MenuError> {
+    let Some(exe_str) = exe_path.to_str() else {
+        return Ok(false);
+    };
+    let legacy_cmd = format!("\"{exe_str}\" pick \"%1\"");
+    let file_cmd_key = format!(r"{FILE_SHELL_KEY}\command");
+    let Some(current) = read_reg_sz(&file_cmd_key, None) else {
+        return Ok(false);
+    };
+    if !current.eq_ignore_ascii_case(&legacy_cmd) {
+        return Ok(false);
+    }
+    register_classic_menu(exe_path)?;
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+pub fn upgrade_legacy_classic_menu(_exe_path: &Path) -> Result<bool, MenuError> {
+    Ok(false)
+}
+
+fn build_menu_command(exe_path: &Path) -> Result<(String, String), MenuError> {
+    build_menu_command_with_arg(exe_path, "%1")
+}
+
+fn build_dir_bg_menu_command(exe_path: &Path) -> Result<(String, String), MenuError> {
+    build_menu_command_with_arg(exe_path, "%V")
+}
+
+/// 完整验证当前用户 HKCU 下的文件、目录与目录空白处三个右键键及其值是否均与当前 exe 一致。
 #[cfg(windows)]
 pub fn is_classic_menu_installed(exe_path: &Path) -> bool {
     let Ok((expected_cmd, expected_icon)) = build_menu_command(exe_path) else {
         return false;
     };
-    for base in [FILE_SHELL_KEY, DIR_SHELL_KEY] {
+    let Ok((expected_bg_cmd, _)) = build_dir_bg_menu_command(exe_path) else {
+        return false;
+    };
+    let targets = [
+        (FILE_SHELL_KEY, expected_cmd.as_str(), true),
+        (DIR_SHELL_KEY, expected_cmd.as_str(), true),
+        (DIR_BG_SHELL_KEY, expected_bg_cmd.as_str(), false),
+    ];
+    for (base, cmd, check_multi_select) in targets {
         if read_reg_sz(base, None).as_deref() != Some(MENU_LABEL) {
             return false;
         }
         if read_reg_sz(base, Some("Icon")).as_deref() != Some(expected_icon.as_str()) {
             return false;
         }
-        if read_reg_sz(base, Some("MultiSelectModel")).as_deref()
-            != Some(MULTI_SELECT_MODEL_SINGLE)
+        if check_multi_select
+            && read_reg_sz(base, Some("MultiSelectModel")).as_deref()
+                != Some(MULTI_SELECT_MODEL_SINGLE)
         {
             return false;
         }
         let cmd_key = format!(r"{base}\command");
-        if read_reg_sz(&cmd_key, None).as_deref() != Some(expected_cmd.as_str()) {
+        if read_reg_sz(&cmd_key, None).as_deref() != Some(cmd) {
             return false;
         }
     }
@@ -83,26 +124,35 @@ pub fn is_classic_menu_installed(_exe_path: &Path) -> bool {
     false
 }
 
-/// 仅向当前用户 HKCU 注册“使用 Pylaios 打开”文件与文件夹静态右键菜单（MultiSelectModel=Single），
+/// 仅向当前用户 HKCU 注册“使用 Pylaios 打开”文件、文件夹及目录空白处静态右键菜单，
 /// 不修改系统目录或 HKLM；已与当前 exe 一致时幂等返回；写入前按原始类型+字节无损捕获快照，
 /// 若快照读取失败直接中止，若写入失败则精确恢复原始注册表状态。
 #[cfg(windows)]
 pub fn register_classic_menu(exe_path: &Path) -> Result<(), MenuError> {
     let (command, icon) = build_menu_command(exe_path)?;
+    let (bg_command, _) = build_dir_bg_menu_command(exe_path)?;
     if is_classic_menu_installed(exe_path) {
         return Ok(());
     }
 
     let snap_file = capture_key_snapshot(FILE_SHELL_KEY)?;
     let snap_dir = capture_key_snapshot(DIR_SHELL_KEY)?;
+    let snap_dir_bg = capture_key_snapshot(DIR_BG_SHELL_KEY)?;
 
     let write_all = || -> Result<(), MenuError> {
-        for base in [FILE_SHELL_KEY, DIR_SHELL_KEY] {
+        let targets = [
+            (FILE_SHELL_KEY, command.as_str(), true),
+            (DIR_SHELL_KEY, command.as_str(), true),
+            (DIR_BG_SHELL_KEY, bg_command.as_str(), false),
+        ];
+        for (base, cmd, set_multi_select) in targets {
             write_reg_sz(base, None, MENU_LABEL)?;
             write_reg_sz(base, Some("Icon"), &icon)?;
-            write_reg_sz(base, Some("MultiSelectModel"), MULTI_SELECT_MODEL_SINGLE)?;
+            if set_multi_select {
+                write_reg_sz(base, Some("MultiSelectModel"), MULTI_SELECT_MODEL_SINGLE)?;
+            }
             let cmd_key = format!(r"{base}\command");
-            write_reg_sz(&cmd_key, None, &command)?;
+            write_reg_sz(&cmd_key, None, cmd)?;
         }
         Ok(())
     };
@@ -110,7 +160,8 @@ pub fn register_classic_menu(exe_path: &Path) -> Result<(), MenuError> {
     if let Err(err) = write_all() {
         let rb_file = restore_key_snapshot(FILE_SHELL_KEY, &snap_file);
         let rb_dir = restore_key_snapshot(DIR_SHELL_KEY, &snap_dir);
-        if let Err(rb_err) = rb_file.and(rb_dir) {
+        let rb_dir_bg = restore_key_snapshot(DIR_BG_SHELL_KEY, &snap_dir_bg);
+        if let Err(rb_err) = rb_file.and(rb_dir).and(rb_dir_bg) {
             return Err(MenuError::RollbackFailed {
                 operation: Box::new(err),
                 rollback: Box::new(rb_err),
@@ -129,7 +180,7 @@ pub fn register_classic_menu(_exe_path: &Path) -> Result<(), MenuError> {
 /// 从当前用户 HKCU 完整移除 Pylaios 右键菜单。
 #[cfg(windows)]
 pub fn unregister_classic_menu() -> Result<(), MenuError> {
-    for base in [FILE_SHELL_KEY, DIR_SHELL_KEY] {
+    for base in [FILE_SHELL_KEY, DIR_SHELL_KEY, DIR_BG_SHELL_KEY] {
         delete_reg_tree(base)?;
     }
     Ok(())
@@ -472,7 +523,18 @@ mod tests {
             build_menu_command(Path::new(r"C:\Program Files\Pylaios\pylaios.exe")).unwrap();
         assert_eq!(
             cmd,
-            r#""C:\Program Files\Pylaios\pylaios.exe" pick "%1""#
+            r#""C:\Program Files\Pylaios\pylaios.exe" route "%1""#
+        );
+        assert_eq!(icon, r#""C:\Program Files\Pylaios\pylaios.exe",0"#);
+    }
+
+    #[test]
+    fn builds_dir_background_command_with_percent_v() {
+        let (cmd, icon) =
+            build_dir_bg_menu_command(Path::new(r"C:\Program Files\Pylaios\pylaios.exe")).unwrap();
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\Pylaios\pylaios.exe" route "%V""#
         );
         assert_eq!(icon, r#""C:\Program Files\Pylaios\pylaios.exe",0"#);
     }
