@@ -309,6 +309,8 @@ pub struct GeneralConfig {
     pub enable_quick_preview: bool,
     #[serde(default = "default_true")]
     pub autostart: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub incognito: bool,
     #[serde(default = "default_history_days")]
@@ -326,6 +328,7 @@ impl Default for GeneralConfig {
             hotkey: default_hotkey(),
             enable_quick_preview: true,
             autostart: true,
+            auto_check_updates: true,
             incognito: false,
             history_days: default_history_days(),
         }

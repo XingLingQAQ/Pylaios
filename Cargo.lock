@@ -5870,7 +5870,7 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "pylaios-core"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "global-hotkey",
  "serde",
@@ -5882,7 +5882,7 @@ dependencies = [
 
 [[package]]
 name = "pylaios-daemon"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5902,7 +5902,7 @@ dependencies = [
 
 [[package]]
 name = "pylaios-discovery"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "image",
  "notify 7.0.0",
@@ -5921,7 +5921,7 @@ dependencies = [
 
 [[package]]
 name = "pylaios-executor"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "pylaios-core",
  "sha2 0.10.9",
@@ -5931,7 +5931,7 @@ dependencies = [
 
 [[package]]
 name = "pylaios-ipc"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5941,7 +5941,7 @@ dependencies = [
 
 [[package]]
 name = "pylaios-router"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "infer",
  "pylaios-core",
@@ -5956,7 +5956,7 @@ dependencies = [
 
 [[package]]
 name = "pylaios-shell-ext"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "pylaios-ipc",
  "windows 0.58.0",
@@ -5965,7 +5965,7 @@ dependencies = [
 
 [[package]]
 name = "pylaios-ui"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "image",
@@ -5981,8 +5981,11 @@ dependencies = [
 
 [[package]]
 name = "pylaios-win-bridge"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "windows 0.58.0",
  "windows-core 0.58.0",

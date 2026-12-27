@@ -6,6 +6,7 @@ pub mod progid;
 pub mod selection;
 pub mod single_instance;
 pub mod system_open;
+pub mod updater;
 
 use thiserror::Error;
 
@@ -68,4 +69,8 @@ pub use selection::capture_foreground_explorer_selection;
 pub use single_instance::{SingleInstanceGuard, acquire_single_instance};
 pub use system_open::{
     has_system_default_handler, has_system_default_url_handler, open_with_system_default,
+};
+pub use updater::{
+    GITHUB_LATEST_RELEASE_API, UpdateApplyResult, UpdateInfo, check_latest_release,
+    current_arch_tag, download_and_apply_update, is_newer_version, parse_semver, parse_sha256sums,
 };

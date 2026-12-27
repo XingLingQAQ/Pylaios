@@ -6,7 +6,7 @@ pub mod theme;
 
 pub use console::{
     ConsoleActions, ConsoleBgEvent, ConsoleInit, EditAppInput, NewAppInput, UpdateAppOutcome,
-    run_console_window,
+    UpdateCheckUiInfo, run_console_window,
 };
 pub use peek::{FilePeekInfo, build_file_peek, format_human_size};
 pub use picker::{

@@ -29,9 +29,8 @@ use pylaios_ipc::{
 use pylaios_router::{parse_trusted_dir_config, read_dir_config_in};
 use pylaios_ui::{
     ConsoleActions, ConsoleBgEvent, ConsoleInit, EditAppInput, NewAppInput, PickerActions,
-    PickerBgEvent, PickerHostCommand, PickerInit, UpdateAppOutcome, build_file_peek,
-    run_console_window,
-    run_picker_host_window, run_picker_window,
+    PickerBgEvent, PickerHostCommand, PickerInit, UpdateAppOutcome, UpdateCheckUiInfo,
+    build_file_peek, run_console_window, run_picker_host_window, run_picker_window,
 };
 use routing::{
     PickerLaunchOptions, RouteDispatchOutcome, apply_picker_candidate_rules, evaluate_and_dispatch,
@@ -181,6 +180,12 @@ enum Commands {
         /// 同时删除 %APPDATA%\Pylaios 中的个人配置、规则与历史
         #[arg(long)]
         purge_data: bool,
+    },
+    /// 检查 GitHub Releases 最新版本并执行 SHA-256 校验自动更新
+    Update {
+        /// 仅检查是否有新版本，不下载安装
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -459,6 +464,7 @@ fn main() -> Result<()> {
                 setup_flow::run_setup_gui(&exe_path, &paths, None, true)
             }
         }
+        Commands::Update { check } => run_cli_update(&exe_path, &paths, check),
     }
 }
 
@@ -1847,6 +1853,19 @@ impl ConsoleActions for DaemonConsoleActions {
         }
     }
 
+    fn toggle_auto_check_updates(&mut self, enabled: bool) -> Result<(), String> {
+        patch_general_settings_ext(
+            &self.paths.config_file,
+            &GeneralSettingsPatch {
+                auto_check_updates: Some(enabled),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| format!("保存自动检查更新配置失败: {e}"))?;
+        self.cfg.general.auto_check_updates = enabled;
+        Ok(())
+    }
+
     fn toggle_incognito(&mut self, enabled: bool) -> Result<(), String> {
         patch_general_settings_ext(
             &self.paths.config_file,
@@ -1866,6 +1885,76 @@ impl ConsoleActions for DaemonConsoleActions {
         self.cfg.discovery = discovery;
         Ok(())
     }
+
+    fn check_for_updates(&mut self, silent: bool) -> Receiver<ConsoleBgEvent> {
+        let (tx, rx) = mpsc::channel();
+        let prefer_setup = !self.paths.portable;
+        std::thread::spawn(move || {
+            let result = pylaios_win_bridge::check_latest_release(
+                env!("CARGO_PKG_VERSION"),
+                prefer_setup,
+            )
+            .map(|info| UpdateCheckUiInfo {
+                current_version: info.current_version,
+                latest_version: info.latest_version,
+                tag_name: info.tag_name,
+                release_url: info.release_url,
+                notes: info.notes,
+                asset_name: info.asset_name,
+                asset_url: info.asset_url,
+                checksums_url: info.checksums_url,
+                has_update: info.has_update,
+            })
+            .map_err(|e| format!("检查更新失败: {e}"));
+            let _ = tx.send(ConsoleBgEvent::UpdateCheckFinished { silent, result });
+        });
+        rx
+    }
+
+    fn apply_update(&mut self, info: UpdateCheckUiInfo) -> Receiver<ConsoleBgEvent> {
+        let (tx, rx) = mpsc::channel();
+        let exe_path = self.exe_path.clone();
+        let is_portable = self.paths.portable;
+        std::thread::spawn(move || {
+            let bridge_info = pylaios_win_bridge::UpdateInfo {
+                current_version: info.current_version,
+                latest_version: info.latest_version,
+                tag_name: info.tag_name,
+                release_url: info.release_url,
+                notes: info.notes,
+                asset_name: info.asset_name,
+                asset_url: info.asset_url,
+                checksums_url: info.checksums_url,
+                has_update: info.has_update,
+            };
+            let result =
+                pylaios_win_bridge::download_and_apply_update(&bridge_info, &exe_path, is_portable)
+                    .map(|res| (res.message, res.should_exit_app))
+                    .map_err(|e| format!("自动更新失败: {e}"));
+            let _ = tx.send(ConsoleBgEvent::UpdateApplyFinished { result });
+        });
+        rx
+    }
+}
+
+fn run_cli_update(exe_path: &Path, paths: &StoragePaths, check_only: bool) -> Result<()> {
+    let info = pylaios_win_bridge::check_latest_release(env!("CARGO_PKG_VERSION"), !paths.portable)
+        .context("检查远程更新失败")?;
+    if !info.has_update {
+        println!("当前已是最新版本 v{}。", info.current_version);
+        return Ok(());
+    }
+    println!(
+        "发现新版本 v{}（当前 v{}）：{}",
+        info.latest_version, info.current_version, info.release_url
+    );
+    if check_only {
+        return Ok(());
+    }
+    let res = pylaios_win_bridge::download_and_apply_update(&info, exe_path, paths.portable)
+        .context("下载并应用更新失败")?;
+    println!("{}", res.message);
+    Ok(())
 }
 
 fn run_console(exe_path: &Path, paths: &StoragePaths) -> Result<()> {
@@ -1905,6 +1994,8 @@ fn run_console(exe_path: &Path, paths: &StoragePaths) -> Result<()> {
         hotkey: cfg.general.hotkey.clone(),
         quick_preview: cfg.general.enable_quick_preview,
         autostart: pylaios_win_bridge::is_autostart_enabled(exe_path),
+        auto_check_updates: cfg.general.auto_check_updates,
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
         incognito: cfg.general.incognito,
         history_keep_days: cfg.general.history_days,
         classic_menu_installed: menu::is_classic_menu_installed(exe_path),

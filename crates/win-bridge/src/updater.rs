@@ -1,0 +1,590 @@
+use crate::BridgeError;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/XingLingQAQ/Pylaios/releases/latest";
+
+/// 检查更新返回的结构化版本信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag_name: String,
+    pub release_url: String,
+    pub notes: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub checksums_url: Option<String>,
+    pub has_update: bool,
+}
+
+/// 自动更新执行结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateApplyResult {
+    pub message: String,
+    pub should_exit_app: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// 返回当前构建架构标识（与 Release 产物命名一致）。
+pub fn current_arch_tag() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
+/// 解析 `v0.1.0` / `0.1.2-rc.1` 形式的版本号三元组。
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// 判断 `latest` 是否严格高于 `current`。
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+/// 从标准 `SHA256SUMS.txt` 文本中解析目标文件名对应的 SHA-256 十六进制摘要。
+pub fn parse_sha256sums(content: &str, target_filename: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && name.eq_ignore_ascii_case(target_filename)
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// 查询 GitHub Releases 最新版本并匹配当前架构的安装包或便携版资产。
+#[cfg(windows)]
+pub fn check_latest_release(
+    current_version: &str,
+    prefer_setup: bool,
+) -> Result<UpdateInfo, BridgeError> {
+    let body = http_get_bytes(
+        GITHUB_LATEST_RELEASE_API,
+        &[
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+        ],
+    )?;
+
+    let release: GithubRelease = serde_json::from_slice(&body).map_err(|err| BridgeError::Win32 {
+        op: "parse_github_release",
+        detail: format!("解析 GitHub Release JSON 失败: {err}"),
+    })?;
+
+    let arch = current_arch_tag();
+    let tag = release.tag_name.trim().to_string();
+    let expected_setup = format!("pylaios-{tag}-{arch}-setup.exe");
+    let expected_portable = format!("pylaios-{tag}-{arch}.exe");
+
+    let primary_name = if prefer_setup {
+        &expected_setup
+    } else {
+        &expected_portable
+    };
+    let fallback_name = if prefer_setup {
+        &expected_portable
+    } else {
+        &expected_setup
+    };
+
+    let chosen_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(primary_name))
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(fallback_name))
+        });
+
+    let (asset_name, asset_url) = match chosen_asset {
+        Some(a) => (a.name.clone(), a.browser_download_url.clone()),
+        None => (String::new(), String::new()),
+    };
+
+    let checksums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
+
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(current_version, &latest_version);
+
+    Ok(UpdateInfo {
+        current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
+        latest_version,
+        tag_name: tag,
+        release_url: release.html_url,
+        notes: release.body,
+        asset_name,
+        asset_url,
+        checksums_url,
+        has_update,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn check_latest_release(
+    _current_version: &str,
+    _prefer_setup: bool,
+) -> Result<UpdateInfo, BridgeError> {
+    Err(BridgeError::UnsupportedPlatform)
+}
+
+/// 下载最新更新包，强制通过 `SHA256SUMS.txt` 校验完整性，随后自动应用更新。
+#[cfg(windows)]
+pub fn download_and_apply_update(
+    info: &UpdateInfo,
+    current_exe: &Path,
+    is_portable: bool,
+) -> Result<UpdateApplyResult, BridgeError> {
+    if info.asset_url.is_empty() || info.asset_name.is_empty() {
+        return Err(BridgeError::Win32 {
+            op: "download_update",
+            detail: "目标 Release 中未找到适配当前架构的更新安装包".to_string(),
+        });
+    }
+    let checksums_url = info.checksums_url.as_deref().ok_or_else(|| BridgeError::Win32 {
+        op: "verify_checksum",
+        detail: "目标 Release 缺少 SHA256SUMS.txt，为安全起见已拒绝自动更新".to_string(),
+    })?;
+
+    // 1. 拉取 SHA256SUMS.txt 并提取预期哈希
+    let sums_bytes = http_get_bytes(checksums_url, &[])?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let expected_hash =
+        parse_sha256sums(&sums_text, &info.asset_name).ok_or_else(|| BridgeError::Win32 {
+            op: "verify_checksum",
+            detail: format!("SHA256SUMS.txt 中未包含 `{}` 的校验值", info.asset_name),
+        })?;
+
+    // 2. 下载目标资产并同步计算 SHA-256
+    let stage_dir = std::env::temp_dir().join("PylaiosUpdate");
+    std::fs::create_dir_all(&stage_dir).map_err(|err| BridgeError::Win32 {
+        op: "create_update_dir",
+        detail: err.to_string(),
+    })?;
+    let download_path = stage_dir.join(&info.asset_name);
+    let actual_hash = http_download_file_sha256(&info.asset_url, &download_path)?;
+
+    if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
+        let _ = std::fs::remove_file(&download_path);
+        return Err(BridgeError::Win32 {
+            op: "verify_checksum",
+            detail: format!(
+                "SHA-256 校验不匹配（预期 {}，实际 {}），已删除损坏文件",
+                &expected_hash[..12],
+                &actual_hash[..12]
+            ),
+        });
+    }
+
+    // 3. 根据运行模式应用更新
+    if !is_portable && crate::installer::is_setup_binary_name(&download_path) {
+        spawn_silent_setup(&download_path)?;
+        Ok(UpdateApplyResult {
+            message: format!(
+                "SHA-256 校验通过，正在后台静默升级至 v{} 并重启守护进程…",
+                info.latest_version
+            ),
+            should_exit_app: true,
+        })
+    } else {
+        schedule_portable_replace(&download_path, current_exe)?;
+        Ok(UpdateApplyResult {
+            message: format!(
+                "SHA-256 校验通过，正在替换便携版至 v{} 并自动重启…",
+                info.latest_version
+            ),
+            should_exit_app: true,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn download_and_apply_update(
+    _info: &UpdateInfo,
+    _current_exe: &Path,
+    _is_portable: bool,
+) -> Result<UpdateApplyResult, BridgeError> {
+    Err(BridgeError::UnsupportedPlatform)
+}
+
+#[cfg(windows)]
+fn spawn_silent_setup(setup_exe: &Path) -> Result<(), BridgeError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    Command::new(setup_exe)
+        .arg("--silent")
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| BridgeError::Win32 {
+            op: "spawn_silent_setup",
+            detail: err.to_string(),
+        })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn schedule_portable_replace(new_exe: &Path, target_exe: &Path) -> Result<(), BridgeError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let src = new_exe.to_str().ok_or(BridgeError::InvalidExePath)?;
+    let dst = target_exe.to_str().ok_or(BridgeError::InvalidExePath)?;
+    if src.contains('"') || dst.contains('"') || src.contains('&') || dst.contains('&') {
+        return Err(BridgeError::InvalidExePath);
+    }
+
+    let script = format!(
+        "ping 127.0.0.1 -n 3 >NUL & move /Y \"{src}\" \"{dst}\" >NUL & start \"\" \"{dst}\" daemon"
+    );
+    Command::new("cmd.exe")
+        .args(["/C", &script])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| BridgeError::Win32 {
+            op: "schedule_portable_replace",
+            detail: err.to_string(),
+        })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+struct ParsedHttpsUrl {
+    host: String,
+    port: u16,
+    path_and_query: String,
+}
+
+#[cfg(windows)]
+fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, BridgeError> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| BridgeError::Win32 {
+        op: "parse_https_url",
+        detail: format!("仅允许通过 HTTPS 访问更新资源: {url}"),
+    })?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => {
+            let parsed_port = p.parse::<u16>().map_err(|_| BridgeError::Win32 {
+                op: "parse_https_url",
+                detail: format!("无效端口: {p}"),
+            })?;
+            (h.to_string(), parsed_port)
+        }
+        _ => (authority.to_string(), 443),
+    };
+    if host.is_empty() {
+        return Err(BridgeError::Win32 {
+            op: "parse_https_url",
+            detail: "URL 缺少主机名".to_string(),
+        });
+    }
+    Ok(ParsedHttpsUrl {
+        host,
+        port,
+        path_and_query,
+    })
+}
+
+#[cfg(windows)]
+fn http_get_bytes(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, BridgeError> {
+    let mut out = Vec::new();
+    winhttp_fetch(url, headers, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn http_download_file_sha256(url: &str, dest: &Path) -> Result<String, BridgeError> {
+    use std::io::Write;
+
+    let mut file = std::fs::File::create(dest).map_err(|err| BridgeError::Win32 {
+        op: "create_download_file",
+        detail: err.to_string(),
+    })?;
+    let mut hasher = Sha256::new();
+    let res = winhttp_fetch(url, &[], |chunk| {
+        file.write_all(chunk).map_err(|err| BridgeError::Win32 {
+            op: "write_download_file",
+            detail: err.to_string(),
+        })?;
+        hasher.update(chunk);
+        Ok(())
+    });
+    if let Err(err) = res {
+        drop(file);
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+#[cfg(windows)]
+fn winhttp_fetch(
+    url: &str,
+    headers: &[(&str, &str)],
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), BridgeError>,
+) -> Result<(), BridgeError> {
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
+        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest,
+    };
+    use windows::core::PCWSTR;
+
+    let parsed = parse_https_url(url)?;
+    let ua_w = crate::to_wide_null(concat!("Pylaios/", env!("CARGO_PKG_VERSION")));
+    let host_w = crate::to_wide_null(&parsed.host);
+    let verb_w = crate::to_wide_null("GET");
+    let path_w = crate::to_wide_null(&parsed.path_and_query);
+
+    let session = unsafe {
+        WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err(BridgeError::Win32 {
+            op: "WinHttpOpen",
+            detail: std::io::Error::last_os_error().to_string(),
+        });
+    }
+
+    let result = (|| -> Result<(), BridgeError> {
+        let connect = unsafe { WinHttpConnect(session, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
+        if connect.is_null() {
+            return Err(BridgeError::Win32 {
+                op: "WinHttpConnect",
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+
+        let inner = (|| -> Result<(), BridgeError> {
+            let request = unsafe {
+                WinHttpOpenRequest(
+                    connect,
+                    PCWSTR(verb_w.as_ptr()),
+                    PCWSTR(path_w.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    std::ptr::null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            };
+            if request.is_null() {
+                return Err(BridgeError::Win32 {
+                    op: "WinHttpOpenRequest",
+                    detail: std::io::Error::last_os_error().to_string(),
+                });
+            }
+
+            let req_res = (|| -> Result<(), BridgeError> {
+                for (k, v) in headers {
+                    let hdr_w = crate::to_wide_null(&format!("{k}: {v}\r\n"));
+                    unsafe {
+                        WinHttpAddRequestHeaders(
+                            request,
+                            &hdr_w[..hdr_w.len() - 1],
+                            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                        )
+                    }
+                    .map_err(|err| BridgeError::Win32 {
+                        op: "WinHttpAddRequestHeaders",
+                        detail: err.to_string(),
+                    })?;
+                }
+
+                unsafe { WinHttpSendRequest(request, None, None, 0, 0, 0) }.map_err(|err| {
+                    BridgeError::Win32 {
+                        op: "WinHttpSendRequest",
+                        detail: err.to_string(),
+                    }
+                })?;
+
+                unsafe { WinHttpReceiveResponse(request, std::ptr::null_mut()) }.map_err(
+                    |err| BridgeError::Win32 {
+                        op: "WinHttpReceiveResponse",
+                        detail: err.to_string(),
+                    },
+                )?;
+
+                let mut status_code: u32 = 0;
+                let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+                unsafe {
+                    WinHttpQueryHeaders(
+                        request,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        PCWSTR::null(),
+                        Some(&mut status_code as *mut u32 as *mut std::ffi::c_void),
+                        &mut status_len,
+                        std::ptr::null_mut(),
+                    )
+                }
+                .map_err(|err| BridgeError::Win32 {
+                    op: "WinHttpQueryHeaders",
+                    detail: err.to_string(),
+                })?;
+
+                if status_code == 404 {
+                    return Err(BridgeError::Win32 {
+                        op: "http_status",
+                        detail: "远程尚未发布任何 Release 版本 (HTTP 404)".to_string(),
+                    });
+                }
+                if !(200..300).contains(&status_code) {
+                    return Err(BridgeError::Win32 {
+                        op: "http_status",
+                        detail: format!("更新服务器返回异常状态码 HTTP {status_code}"),
+                    });
+                }
+
+                let mut buf = vec![0u8; 32 * 1024];
+                loop {
+                    let mut avail: u32 = 0;
+                    unsafe { WinHttpQueryDataAvailable(request, &mut avail) }.map_err(|err| {
+                        BridgeError::Win32 {
+                            op: "WinHttpQueryDataAvailable",
+                            detail: err.to_string(),
+                        }
+                    })?;
+                    if avail == 0 {
+                        break;
+                    }
+                    let mut remaining = avail as usize;
+                    while remaining > 0 {
+                        let to_read = remaining.min(buf.len()) as u32;
+                        let mut read: u32 = 0;
+                        unsafe {
+                            WinHttpReadData(
+                                request,
+                                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                                to_read,
+                                &mut read,
+                            )
+                        }
+                        .map_err(|err| BridgeError::Win32 {
+                            op: "WinHttpReadData",
+                            detail: err.to_string(),
+                        })?;
+                        if read == 0 {
+                            break;
+                        }
+                        on_chunk(&buf[..read as usize])?;
+                        remaining = remaining.saturating_sub(read as usize);
+                    }
+                }
+                Ok(())
+            })();
+
+            let _ = unsafe { WinHttpCloseHandle(request) };
+            req_res
+        })();
+
+        let _ = unsafe { WinHttpCloseHandle(connect) };
+        inner
+    })();
+
+    let _ = unsafe { WinHttpCloseHandle(session) };
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_compares_semver() {
+        assert_eq!(parse_semver("v0.1.0"), Some((0, 1, 0)));
+        assert_eq!(parse_semver("1.2.3-beta.1"), Some((1, 2, 3)));
+        assert!(is_newer_version("0.1.0", "v0.1.1"));
+        assert!(is_newer_version("0.1.9", "0.2.0"));
+        assert!(!is_newer_version("0.1.0", "v0.1.0"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn parses_sha256sums_correctly() {
+        let content = "\
+cfd878c984925ab501c9201f671734a1eec6e8d5c8b9c50832ef70006e8843f9  pylaios-v0.1.1-x64-setup.exe
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *pylaios-v0.1.1-x64.exe
+";
+        assert_eq!(
+            parse_sha256sums(content, "pylaios-v0.1.1-x64-setup.exe").as_deref(),
+            Some("cfd878c984925ab501c9201f671734a1eec6e8d5c8b9c50832ef70006e8843f9")
+        );
+        assert_eq!(
+            parse_sha256sums(content, "pylaios-v0.1.1-x64.exe").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert!(parse_sha256sums(content, "missing.exe").is_none());
+    }
+}

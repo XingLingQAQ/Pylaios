@@ -34,7 +34,7 @@ Pylaios replaces Windows' fragmented "Open with" flow with a single, GPU-acceler
   - Classic Explorer context menu (files, folders, directory background) and optional Windows 11 top-level modern context menu (`IExplorerCommand` + Sparse MSIX);
   - Automatic `HKCU` extension association for unconditional file rules while preserving original file-type icons and restoring prior defaults/MRU on rule removal;
   - Global hotkey (default `Alt+Shift+O`), system tray daemon, and login autostart.
-- **Native GPUI Installer & Portable Mode**: Single-binary self-contained setup wizard (`pylaios-vX.Y.Z-<arch>-setup.exe`) with install, in-place upgrade, silent `/S` deployment, Start Menu shortcut, and clean uninstallation. Place a `.portable` marker file next to `pylaios.exe` to store all config and SQLite data locally.
+- **Native GPUI Installer, Verified Auto-Update & Portable Mode**: Single-binary self-contained setup wizard (`pylaios-vX.Y.Z-<arch>-setup.exe`) with install, in-place upgrade, silent `/S` deployment, Start Menu shortcut, and clean uninstallation; built-in Update Center checks GitHub Releases and verifies `SHA256SUMS.txt` before applying updates automatically. Place a `.portable` marker file next to `pylaios.exe` to store all config and SQLite data locally.
 
 ## Footprint & Performance
 
@@ -65,10 +65,10 @@ Grab the latest release from [GitHub Releases](https://github.com/XingLingQAQ/Py
 
 ```powershell
 # Silent install to default directory (%LOCALAPPDATA%\Programs\Pylaios)
-.\pylaios-v0.1.1-x64-setup.exe /S
+.\pylaios-v0.1.0-x64-setup.exe /S
 
 # Custom directory without autostart
-.\pylaios-v0.1.1-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+.\pylaios-v0.1.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
 
 # Silent uninstall (preserves %APPDATA%\Pylaios unless --purge-data is passed)
 pylaios uninstall --silent
@@ -91,6 +91,7 @@ All commands are built directly into `pylaios.exe`. See [`docs/CLI.md`](docs/CLI
 | `pylaios trust [dir]` / `untrust [dir]` / `trusted` | Manage SHA-256 trust entries for project `.openwith.toml` files |
 | `pylaios setup [--silent] [--dir <path>]` | Launch the native installer/updater wizard (or silent install) |
 | `pylaios uninstall [--silent] [--purge-data]` | Launch the native uninstaller wizard (or silent uninstall) |
+| `pylaios update [--check]` | Check GitHub Releases for updates and apply SHA-256 verified auto-update |
 | `pylaios ping` / `stop-daemon` | Check daemon status or shut down gracefully |
 | `pylaios repair --restore-com` | Remove `HKCU` COM "Open with" takeover and restore Windows defaults immediately |
 | `pylaios register-menu` / `unregister-menu` | Register or remove classic Explorer context menu entries |

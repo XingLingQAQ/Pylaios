@@ -84,6 +84,20 @@ enum HistoryFilter {
     NoExt,
 }
 
+/// 管理后台更新中心展示用的版本检查结果。
+#[derive(Debug, Clone)]
+pub struct UpdateCheckUiInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag_name: String,
+    pub release_url: String,
+    pub notes: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub checksums_url: Option<String>,
+    pub has_update: bool,
+}
+
 /// 后台线程发回管理面板的事件。
 pub enum ConsoleBgEvent {
     IconsLoaded {
@@ -99,6 +113,13 @@ pub enum ConsoleBgEvent {
     Banner {
         message: String,
         is_error: bool,
+    },
+    UpdateCheckFinished {
+        silent: bool,
+        result: Result<UpdateCheckUiInfo, String>,
+    },
+    UpdateApplyFinished {
+        result: Result<(String, bool), String>,
     },
 }
 
@@ -121,6 +142,8 @@ pub struct ConsoleInit {
     pub hotkey: String,
     pub quick_preview: bool,
     pub autostart: bool,
+    pub auto_check_updates: bool,
+    pub current_version: String,
     pub incognito: bool,
     pub history_keep_days: u32,
 
@@ -242,8 +265,13 @@ pub trait ConsoleActions: 'static {
     ) -> Result<(), String>;
     fn toggle_quick_preview(&mut self, enabled: bool) -> Result<(), String>;
     fn toggle_autostart(&mut self, enabled: bool) -> Result<bool, (bool, String)>;
+    fn toggle_auto_check_updates(&mut self, enabled: bool) -> Result<(), String>;
     fn toggle_incognito(&mut self, enabled: bool) -> Result<(), String>;
     fn update_discovery(&mut self, discovery: DiscoveryConfig) -> Result<(), String>;
+
+    // 检查更新与自动更新
+    fn check_for_updates(&mut self, silent: bool) -> Receiver<ConsoleBgEvent>;
+    fn apply_update(&mut self, info: UpdateCheckUiInfo) -> Receiver<ConsoleBgEvent>;
 }
 
 // ---------------- 抽屉表单独立状态 ----------------
@@ -350,6 +378,14 @@ struct ConsoleView<A: ConsoleActions> {
     com_openwith_installed: bool,
     com_openwith_error: Option<String>,
     scanning: bool,
+
+    // 检查更新与自动更新状态
+    current_version: String,
+    auto_check_updates: bool,
+    update_checking: bool,
+    update_applying: bool,
+    update_info: Option<UpdateCheckUiInfo>,
+    update_status_msg: Option<(bool, String)>,
 
     // 页面搜索与筛选
     rule_search_input: Entity<InputState>,
@@ -504,6 +540,12 @@ impl<A: ConsoleActions> ConsoleView<A> {
             _ => init.theme,
         };
 
+        let auto_check_rx = if init.auto_check_updates {
+            Some(actions.check_for_updates(true))
+        } else {
+            None
+        };
+
         let view = Self {
             actions,
             active_tab: initial_tab,
@@ -531,6 +573,12 @@ impl<A: ConsoleActions> ConsoleView<A> {
             com_openwith_installed: init.com_openwith_installed,
             com_openwith_error: init.com_openwith_error,
             scanning: false,
+            current_version: init.current_version,
+            auto_check_updates: init.auto_check_updates,
+            update_checking: auto_check_rx.is_some(),
+            update_applying: false,
+            update_info: None,
+            update_status_msg: None,
             rule_search_input,
             rule_search: String::new(),
             rule_filter: RuleFilter::All,
@@ -565,6 +613,9 @@ impl<A: ConsoleActions> ConsoleView<A> {
         if let Some(rx) = bg_rx {
             Self::spawn_bg_receiver(rx, cx);
         }
+        if let Some(rx) = auto_check_rx {
+            Self::spawn_bg_receiver(rx, cx);
+        }
         view
     }
 
@@ -595,6 +646,59 @@ impl<A: ConsoleActions> ConsoleView<A> {
                         ConsoleBgEvent::Banner { message, is_error } => {
                             view.scanning = false;
                             view.push_toast(!is_error, message, cx);
+                        }
+                        ConsoleBgEvent::UpdateCheckFinished { silent, result } => {
+                            view.update_checking = false;
+                            match result {
+                                Ok(info) => {
+                                    if info.has_update {
+                                        let msg = format!(
+                                            "发现新版本 v{}（当前 v{}）",
+                                            info.latest_version, info.current_version
+                                        );
+                                        view.update_status_msg = Some((true, msg.clone()));
+                                        view.push_toast(true, msg, cx);
+                                    } else {
+                                        let msg = format!(
+                                            "当前已是最新版本 v{}",
+                                            info.current_version
+                                        );
+                                        view.update_status_msg = Some((true, msg.clone()));
+                                        if !silent {
+                                            view.push_toast(true, msg, cx);
+                                        }
+                                    }
+                                    view.update_info = Some(info);
+                                }
+                                Err(err) => {
+                                    view.update_status_msg = Some((false, err.clone()));
+                                    if !silent {
+                                        view.push_toast(false, err, cx);
+                                    }
+                                }
+                            }
+                        }
+                        ConsoleBgEvent::UpdateApplyFinished { result } => {
+                            view.update_applying = false;
+                            match result {
+                                Ok((msg, should_exit)) => {
+                                    view.update_status_msg = Some((true, msg.clone()));
+                                    view.push_toast(true, msg, cx);
+                                    if should_exit {
+                                        cx.spawn(async move |_this, cx| {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(900))
+                                                .await;
+                                            cx.update(|cx| cx.quit());
+                                        })
+                                        .detach();
+                                    }
+                                }
+                                Err(err) => {
+                                    view.update_status_msg = Some((false, err.clone()));
+                                    view.push_toast(false, err, cx);
+                                }
+                            }
                         }
                     }
                     cx.notify();

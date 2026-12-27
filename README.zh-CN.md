@@ -34,7 +34,7 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
   - 传统右键菜单（文件、文件夹、目录空白处）与可选 Windows 11 一级现代右键菜单扩展（`IExplorerCommand` + Sparse MSIX）；
   - 无附加条件文件规则自动接管对应扩展名，同时保留原文件类型图标并在规则变更/删除时自动恢复原默认程序与 MRU；
   - 托盘常驻、可配置全局快捷键（默认 `Alt+Shift+O`）与开机自启。
-- **原生 GPUI 安装器与便携模式**：单文件自托管安装向导（`pylaios-vX.Y.Z-<arch>-setup.exe`）集安装、原地升级、静默 `/S` 部署、开始菜单快捷方式与完整卸载还原于一体；在 `pylaios.exe` 同目录放置 `.portable` 文件即自动切换便携模式。
+- **原生 GPUI 安装器、SHA-256 校验自动更新与便携模式**：单文件自托管安装向导（`pylaios-vX.Y.Z-<arch>-setup.exe`）集安装、原地升级、静默 `/S` 部署、开始菜单快捷方式与完整卸载还原于一体；内置更新中心支持启动自动检查 GitHub Releases 并在严格校验 `SHA256SUMS.txt` 后一键自动升级；在 `pylaios.exe` 同目录放置 `.portable` 文件即自动切换便携模式。
 
 ## 体积与资源占用
 
@@ -65,10 +65,10 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
 
 ```powershell
 # 静默安装到默认目录（%LOCALAPPDATA%\Programs\Pylaios）
-.\pylaios-v0.1.1-x64-setup.exe /S
+.\pylaios-v0.1.0-x64-setup.exe /S
 
 # 自定义安装目录且关闭开机自启
-.\pylaios-v0.1.1-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+.\pylaios-v0.1.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
 
 # 静默卸载（默认保留 %APPDATA%\Pylaios 配置，追加 --purge-data 一并清理）
 pylaios uninstall --silent
@@ -91,6 +91,7 @@ pylaios uninstall --silent
 | `pylaios trust [dir]` / `untrust [dir]` / `trusted` | 信任、撤销或列出项目级 `.openwith.toml` |
 | `pylaios setup [--silent] [--dir <path>]` | 启动原生安装/更新向导（或静默安装） |
 | `pylaios uninstall [--silent] [--purge-data]` | 启动原生卸载向导（或静默卸载） |
+| `pylaios update [--check]` | 检查 GitHub Releases 更新并执行 SHA-256 校验自动更新 |
 | `pylaios ping` / `stop-daemon` | 探测或优雅停止后台守护进程 |
 | `pylaios repair --restore-com` | 立即移除 HKCU「打开方式」接管并还原系统原生行为 |
 | `pylaios register-menu` / `unregister-menu` | 注册或移除传统资源管理器右键菜单 |

@@ -1,6 +1,7 @@
 use super::*;
 use crate::theme::lucide_icon;
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::Disableable as _;
 
 impl<A: ConsoleActions> ConsoleView<A> {
     pub(super) fn render_settings_page(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -50,6 +51,7 @@ impl<A: ConsoleActions> ConsoleView<A> {
                             .flex_col()
                             .gap(px(20.))
                             .child(self.render_settings_integration_card(pal, cx))
+                            .child(self.render_settings_update_card(pal, cx))
                             .child(self.render_settings_picker_card(pal, cx))
                             .child(self.render_settings_discovery_card(pal, cx)),
                     ),
@@ -1319,6 +1321,201 @@ impl<A: ConsoleActions> ConsoleView<A> {
                         })),
                 ),
             )
+            .into_any_element()
+    }
+
+    fn render_settings_update_card(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let has_update = self
+            .update_info
+            .as_ref()
+            .is_some_and(|info| info.has_update);
+        let update_info_clone = self.update_info.clone();
+        let checking = self.update_checking;
+        let applying = self.update_applying;
+
+        let notes_preview = self.update_info.as_ref().and_then(|info| {
+            let trimmed = info.notes.trim();
+            if !info.has_update || trimmed.is_empty() {
+                return None;
+            }
+            let snippet: String = trimmed.lines().take(5).collect::<Vec<_>>().join("\n");
+            Some(snippet)
+        });
+
+        div()
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(pal.surface_bg)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_primary)
+                                    .child("更新中心"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(1.5))
+                                    .rounded(px(6.))
+                                    .bg(pal.subtle_bg)
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .text_xs()
+                                    .text_color(pal.ink_secondary)
+                                    .child(format!("v{}", self.current_version)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("btn-check-updates")
+                                    .xsmall()
+                                    .disabled(checking || applying)
+                                    .label(if checking {
+                                        "正在检查…"
+                                    } else {
+                                        "检查更新"
+                                    })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        if this.update_checking || this.update_applying {
+                                            return;
+                                        }
+                                        this.update_checking = true;
+                                        this.update_status_msg = None;
+                                        let rx = this.actions.check_for_updates(false);
+                                        Self::spawn_bg_receiver(rx, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(
+                                update_info_clone.filter(|_| has_update),
+                                |el, info| {
+                                    el.child(
+                                        Button::new("btn-apply-update")
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(applying || checking)
+                                            .label(if applying {
+                                                "正在校验并更新…".to_string()
+                                            } else {
+                                                format!("更新到 v{}", info.latest_version)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                if this.update_applying {
+                                                    return;
+                                                }
+                                                this.update_applying = true;
+                                                this.update_status_msg = Some((
+                                                    true,
+                                                    format!(
+                                                        "正在下载 v{} 并校验 SHA-256…",
+                                                        info.latest_version
+                                                    ),
+                                                ));
+                                                let rx = this.actions.apply_update(info.clone());
+                                                Self::spawn_bg_receiver(rx, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.ink_primary)
+                                    .child("启动时自动检查更新"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.ink_muted)
+                                    .child("从 GitHub Releases 拉取版本信息，自动更新前强制校验 SHA256SUMS.txt"),
+                            ),
+                    )
+                    .child(
+                        Switch::new("sw-auto-check-updates")
+                            .checked(self.auto_check_updates)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                match this.actions.toggle_auto_check_updates(*checked) {
+                                    Ok(()) => {
+                                        this.auto_check_updates = *checked;
+                                        this.notify_ok(
+                                            if *checked {
+                                                "已开启启动时自动检查更新"
+                                            } else {
+                                                "已关闭启动时自动检查更新"
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }
+                                    Err(err) => this.notify_err(err, window, cx),
+                                }
+                            })),
+                    ),
+            )
+            .when_some(self.update_status_msg.clone(), |el, (ok, msg)| {
+                el.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .bg(if ok { pal.subtle_bg } else { pal.error_bg })
+                        .border_1()
+                        .border_color(pal.border_subtle)
+                        .text_xs()
+                        .text_color(if ok { pal.ink_secondary } else { pal.error_text })
+                        .child(msg),
+                )
+            })
+            .when_some(notes_preview, |el, notes| {
+                el.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(pal.subtle_bg)
+                        .border_1()
+                        .border_color(pal.border_subtle)
+                        .text_xs()
+                        .text_color(pal.ink_secondary)
+                        .child(notes),
+                )
+            })
             .into_any_element()
     }
 }
