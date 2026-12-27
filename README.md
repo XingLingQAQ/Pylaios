@@ -65,10 +65,10 @@ Grab the latest release from [GitHub Releases](https://github.com/XingLingQAQ/Py
 
 ```powershell
 # Silent install to default directory (%LOCALAPPDATA%\Programs\Pylaios)
-.\pylaios-v0.1.0-x64-setup.exe /S
+.\pylaios-v0.1.1-x64-setup.exe /S
 
 # Custom directory without autostart
-.\pylaios-v0.1.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+.\pylaios-v0.1.1-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
 
 # Silent uninstall (preserves %APPDATA%\Pylaios unless --purge-data is passed)
 pylaios uninstall --silent

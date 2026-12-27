@@ -65,10 +65,10 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
 
 ```powershell
 # 静默安装到默认目录（%LOCALAPPDATA%\Programs\Pylaios）
-.\pylaios-v0.1.0-x64-setup.exe /S
+.\pylaios-v0.1.1-x64-setup.exe /S
 
 # 自定义安装目录且关闭开机自启
-.\pylaios-v0.1.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+.\pylaios-v0.1.1-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
 
 # 静默卸载（默认保留 %APPDATA%\Pylaios 配置，追加 --purge-data 一并清理）
 pylaios uninstall --silent
