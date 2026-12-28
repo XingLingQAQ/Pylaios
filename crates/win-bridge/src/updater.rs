@@ -382,6 +382,143 @@ fn http_download_file_sha256(url: &str, dest: &Path) -> Result<String, BridgeErr
     Ok(hex)
 }
 
+/// 更新请求默认代理来源的环境变量优先级。
+const PROXY_ENV_VARS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// 将代理地址规范化为 WinHTTP `WINHTTP_ACCESS_TYPE_NAMED_PROXY` 可接受的 `http://host:port` 形式。
+/// 仅支持 HTTP/HTTPS 代理；SOCKS 等 WinHTTP 不支持直接使用的协议返回 `None` 以回退自动代理。
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        rest
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+    if without_scheme.is_empty() {
+        return None;
+    }
+    Some(format!("http://{without_scheme}"))
+}
+
+/// 解析 Windows `Internet Settings\ProxyServer` 设置：
+/// 既支持单一 `host:port`，也支持 `http=host:port;https=host:port` 协议列表（优先 HTTPS 代理）。
+fn proxy_from_server_setting(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains('=') {
+        return normalize_proxy_url(raw);
+    }
+    let mut http_proxy = None;
+    let mut https_proxy = None;
+    for part in raw.split(';') {
+        let Some((scheme, addr)) = part.split_once('=') else {
+            continue;
+        };
+        let addr = addr.trim();
+        if addr.is_empty() {
+            continue;
+        }
+        match scheme.trim().to_ascii_lowercase().as_str() {
+            "https" => https_proxy = Some(addr),
+            "http" => http_proxy = Some(addr),
+            _ => {}
+        }
+    }
+    https_proxy.or(http_proxy).and_then(normalize_proxy_url)
+}
+
+/// 优先读取常见代理环境变量（HTTPS_PROXY / ALL_PROXY / HTTP_PROXY）。
+fn resolve_proxy_from_env() -> Option<String> {
+    for key in PROXY_ENV_VARS {
+        if let Ok(raw) = std::env::var(key)
+            && let Some(proxy) = normalize_proxy_url(&raw)
+        {
+            return Some(proxy);
+        }
+    }
+    None
+}
+
+/// 读取 Windows 系统代理（HKCU Internet Settings），供从资源管理器启动、没有继承终端环境变量的进程使用。
+#[cfg(windows)]
+fn resolve_proxy_from_system() -> Option<String> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows::core::w;
+
+    let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut enabled: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            w!("ProxyEnable"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut enabled as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() || enabled == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; 2048];
+    let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            w!("ProxyServer"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            Some(&mut bytes),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let len = buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or((bytes as usize / 2).min(buf.len()));
+    let raw = String::from_utf16_lossy(&buf[..len]);
+    proxy_from_server_setting(&raw)
+}
+
+/// 解析一次更新请求应使用的代理：环境变量优先，其次 Windows 系统代理。
+/// 返回 `None` 表示未显式配置代理，交给 WinHTTP 自动代理（PAC/WPAD/直连）处理。
+fn resolve_update_proxy() -> Option<String> {
+    if let Some(proxy) = resolve_proxy_from_env() {
+        return Some(proxy);
+    }
+    #[cfg(windows)]
+    if let Some(proxy) = resolve_proxy_from_system() {
+        return Some(proxy);
+    }
+    None
+}
+
 #[cfg(windows)]
 fn winhttp_fetch(
     url: &str,
@@ -389,11 +526,12 @@ fn winhttp_fetch(
     mut on_chunk: impl FnMut(&[u8]) -> Result<(), BridgeError>,
 ) -> Result<(), BridgeError> {
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+        WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest,
     };
     use windows::core::PCWSTR;
 
@@ -403,11 +541,17 @@ fn winhttp_fetch(
     let verb_w = crate::to_wide_null("GET");
     let path_w = crate::to_wide_null(&parsed.path_and_query);
 
+    // 更新检查与下载默认走系统/环境代理；没有显式代理配置时再交给 WinHTTP 自动代理探测。
+    let proxy_w = resolve_update_proxy().map(|p| crate::to_wide_null(&p));
+    let (access_type, proxy_ptr) = match &proxy_w {
+        Some(proxy) => (WINHTTP_ACCESS_TYPE_NAMED_PROXY, PCWSTR(proxy.as_ptr())),
+        None => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null()),
+    };
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(ua_w.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
+            access_type,
+            proxy_ptr,
             PCWSTR::null(),
             0,
         )
@@ -569,6 +713,37 @@ mod tests {
         assert!(is_newer_version("0.1.9", "0.2.0"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn parses_proxy_settings_and_env_urls() {
+        assert_eq!(
+            normalize_proxy_url("http://127.0.0.1:7890/").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            normalize_proxy_url("https://proxy.local:8443").as_deref(),
+            Some("http://proxy.local:8443")
+        );
+        assert_eq!(normalize_proxy_url("socks5://127.0.0.1:1080"), None);
+        assert_eq!(normalize_proxy_url("  "), None);
+        assert_eq!(
+            proxy_from_server_setting("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            proxy_from_server_setting("http=127.0.0.1:8080;https=127.0.0.1:8443").as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            proxy_from_server_setting("http=127.0.0.1:8080").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(proxy_from_server_setting("socks=127.0.0.1:1080"), None);
     }
 
     #[test]

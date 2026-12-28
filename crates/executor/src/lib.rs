@@ -92,12 +92,12 @@ pub fn build_launch_plans(
         let primary_ctx = context_targets.first().map(PathBuf::as_path);
         let args = render_args(&raw_templates, arg_targets)?;
         let cwd = match profile.and_then(|p| p.cwd.as_deref()) {
-            Some(tpl) => Some(PathBuf::from(render_single_token(
+            Some(tpl) => Some(expand_env_vars(&PathBuf::from(render_single_token(
                 tpl,
                 primary_ctx,
                 context_targets,
-            )?)),
-            None => app.working_dir.clone(),
+            )?))),
+            None => app.working_dir.as_deref().map(expand_env_vars),
         };
 
         Ok(LaunchPlan {
@@ -120,14 +120,52 @@ pub fn build_launch_plans(
         MultiFileStrategy::M3u8 if targets.len() > 1 => {
             let primary_ctx = targets.first().map(PathBuf::as_path);
             let resolved_cwd = match profile.and_then(|p| p.cwd.as_deref()) {
-                Some(tpl) => Some(PathBuf::from(render_single_token(tpl, primary_ctx, targets)?)),
-                None => app.working_dir.clone(),
+                Some(tpl) => Some(expand_env_vars(&PathBuf::from(render_single_token(
+                    tpl, primary_ctx, targets,
+                )?))),
+                None => app.working_dir.as_deref().map(expand_env_vars),
             };
             let playlist_path = write_temp_m3u8(targets, resolved_cwd.as_deref())?;
             Ok(vec![build_one(std::slice::from_ref(&playlist_path), targets)?])
         }
         _ => Ok(vec![build_one(targets, targets)?]),
     }
+}
+
+/// 展开路径中的 `%VAR%` 环境变量。
+/// Windows 开始菜单快捷方式的工作目录常保存为 `%HOMEDRIVE%%HOMEPATH%` 这类未展开形式，
+/// 在构造启动计划时展开后再交给 `execute_plans` 校验，避免合法快捷方式因 cwd 不存在而无法启动。
+#[cfg(windows)]
+fn expand_env_vars(path: &Path) -> PathBuf {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows::core::HSTRING;
+
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if !raw.contains('%') {
+        return path.to_path_buf();
+    }
+    let src = HSTRING::from(raw);
+    let required = unsafe { ExpandEnvironmentStringsW(&src, None) };
+    if required == 0 || required > 32_768 {
+        return path.to_path_buf();
+    }
+    let mut buf = vec![0u16; required as usize];
+    let written = unsafe { ExpandEnvironmentStringsW(&src, Some(&mut buf)) };
+    if written == 0 || written as usize > buf.len() {
+        return path.to_path_buf();
+    }
+    let len = buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(written.saturating_sub(1) as usize);
+    PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[cfg(not(windows))]
+fn expand_env_vars(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 fn write_temp_m3u8(targets: &[PathBuf], base_cwd: Option<&Path>) -> Result<PathBuf, ExecError> {
@@ -407,6 +445,17 @@ mod tests {
             r#"say "hi""#.to_string(),
         ]);
         assert_eq!(joined, r#"-r "D:\My Projects\Pylaios\\" "say \"hi\"""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expands_shortcut_env_vars_in_working_dir() {
+        let mut app = sample_app();
+        app.working_dir = Some(PathBuf::from(r"%HOMEDRIVE%%HOMEPATH%"));
+        let plans = build_launch_plans(&app, None, &[], false).unwrap();
+        let cwd = plans[0].cwd.clone().expect("cwd should be present");
+        assert!(!cwd.to_string_lossy().contains('%'), "cwd={}", cwd.display());
+        assert!(cwd.is_dir(), "cwd={}", cwd.display());
     }
 
     #[test]
