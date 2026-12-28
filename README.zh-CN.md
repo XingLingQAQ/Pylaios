@@ -196,6 +196,10 @@ cargo test --workspace
 - [使用指南](docs/USAGE.md) — 选择器与管理后台用法、系统集成开关与排查指南
 - [开发指南](docs/DEVELOPMENT.md) — 开发环境、构建测试与代码规范
 
+## 友情链接
+
+- [Linux.do](https://linux.do) — 一个真诚、友善的计算机技术交流社区。
+
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。

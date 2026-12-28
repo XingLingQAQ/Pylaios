@@ -196,6 +196,10 @@ Optional Windows 11 modern context menu extension (requires Windows SDK `MakeApp
 - [Usage Guide](docs/USAGE.md) — picker workflows, system integration toggles, and troubleshooting
 - [Development Guide](docs/DEVELOPMENT.md) — build, test, and contribution conventions
 
+## Friend Links
+
+- [Linux.do](https://linux.do) — A friendly community for computer technology enthusiasts.
+
 ## License
 
 Released under the [MIT License](LICENSE).
