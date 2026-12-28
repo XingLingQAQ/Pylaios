@@ -11,7 +11,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pylaios_core::{AppEntry, LaunchProfile, PickerLayout, ThemeMode, WindowPosition};
 use pylaios_discovery::{CachedIcon, build_pinyin_keys, fuzzy_search_apps};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -286,6 +288,8 @@ struct PickerView<A: PickerActions> {
     last_click: Option<(String, Instant)>,
     error_banner: Option<String>,
     focus_handle: FocusHandle,
+    /// 轮盘画布在窗口坐标系中的实际边界，用于扇形命中测试。
+    pie_bounds: Rc<Cell<Bounds<Pixels>>>,
     is_host: bool,
     visible: bool,
     shown_at: Instant,
@@ -632,7 +636,11 @@ fn score_and_partition_apps(
             && pylaios_core::category::contains(expected, &app.category)
             && (!browser || allow_browser_rec)
         {
-            score += if score == 0.0 { RECOMMEND_THRESHOLD } else { 8.0 };
+            score += if score == 0.0 {
+                RECOMMEND_THRESHOLD
+            } else {
+                8.0
+            };
         }
         scored.push((score, orig_idx, app));
     }
@@ -654,6 +662,95 @@ fn score_and_partition_apps(
         }
     }
     (recommended, others)
+}
+
+/// 轮盘选择器的几何常量与命中测试（与原型 356px 轮盘等比收敛到选择器可用高度内）。
+const PIE_WHEEL_SIZE: f32 = 316.0;
+const PIE_OUTER_RADIUS: f32 = 136.0;
+const PIE_INNER_RADIUS: f32 = 55.0;
+const PIE_LABEL_RADIUS: f32 = 98.0;
+const PIE_HUB_SIZE: f32 = 98.0;
+const PIE_SLOT_GAP: f32 = 0.032;
+const PIE_MAX_SLOTS: usize = 8;
+
+fn pie_sector_angles(index: usize, slot_count: usize) -> (f32, f32) {
+    let span = std::f32::consts::TAU / slot_count.max(1) as f32;
+    let base = index as f32 * span - std::f32::consts::FRAC_PI_2;
+    (base + PIE_SLOT_GAP / 2.0, base + span - PIE_SLOT_GAP / 2.0)
+}
+
+fn pie_sector_hit_test(
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    slot_count: usize,
+) -> Option<usize> {
+    let count = slot_count.max(1);
+    let center_x = bounds.origin.x.as_f32() + PIE_WHEEL_SIZE / 2.0;
+    let center_y = bounds.origin.y.as_f32() + PIE_WHEEL_SIZE / 2.0;
+    let dx = position.x.as_f32() - center_x;
+    let dy = position.y.as_f32() - center_y;
+    let radius = dx.hypot(dy);
+    if !(PIE_INNER_RADIUS..=PIE_OUTER_RADIUS + 3.0).contains(&radius) {
+        return None;
+    }
+    // 将屏幕角度换算为以 12 点钟为 0°、顺时针递增的扇区坐标。
+    let angle = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+    let span = std::f32::consts::TAU / count as f32;
+    let idx = (angle / span).floor() as usize;
+    let offset = angle - idx as f32 * span;
+    (offset >= PIE_SLOT_GAP / 2.0 && offset <= span - PIE_SLOT_GAP / 2.0)
+        .then_some(idx.min(count - 1))
+}
+
+/// 构建环形扇区路径；`stroke_width` 为 `Some` 时返回描边路径，否则返回填充路径。
+fn pie_sector_path(
+    center_x: f32,
+    center_y: f32,
+    inner_r: f32,
+    outer_r: f32,
+    start: f32,
+    end: f32,
+    stroke_width: Option<f32>,
+) -> Option<Path> {
+    let mut builder = match stroke_width {
+        Some(width) => PathBuilder::stroke(px(width)),
+        None => PathBuilder::fill(),
+    };
+    let point_at = |radius: f32, angle: f32| {
+        point(
+            px(center_x + radius * angle.cos()),
+            px(center_y + radius * angle.sin()),
+        )
+    };
+    let large_arc = (end - start).abs() > std::f32::consts::PI;
+    builder.move_to(point_at(outer_r, start));
+    builder.arc_to(
+        point(px(outer_r), px(outer_r)),
+        px(0.),
+        large_arc,
+        true,
+        point_at(outer_r, end),
+    );
+    builder.line_to(point_at(inner_r, end));
+    builder.arc_to(
+        point(px(inner_r), px(inner_r)),
+        px(0.),
+        large_arc,
+        false,
+        point_at(inner_r, start),
+    );
+    builder.close();
+    builder.build().ok()
+}
+
+fn pie_pointer_path(center_x: f32, center_y: f32, angle: f32) -> Option<Path> {
+    let mut builder = PathBuilder::stroke(px(2.0));
+    builder.move_to(point(px(center_x), px(center_y)));
+    builder.line_to(point(
+        px(center_x + PIE_INNER_RADIUS * angle.cos()),
+        px(center_y + PIE_INNER_RADIUS * angle.sin()),
+    ));
+    builder.build().ok()
 }
 
 impl<A: PickerActions> PickerView<A> {
@@ -707,9 +804,7 @@ impl<A: PickerActions> PickerView<A> {
             }
             if window.is_window_active() {
                 this.was_ever_active = true;
-            } else if this.was_ever_active
-                && this.shown_at.elapsed() > Duration::from_millis(120)
-            {
+            } else if this.was_ever_active && this.shown_at.elapsed() > Duration::from_millis(120) {
                 this.dismiss(window, cx);
             }
         });
@@ -770,6 +865,7 @@ impl<A: PickerActions> PickerView<A> {
             last_click: None,
             error_banner: None,
             focus_handle,
+            pie_bounds: Rc::new(Cell::new(Bounds::default())),
             is_host,
             visible: initially_visible,
             shown_at: Instant::now(),
@@ -1129,10 +1225,12 @@ impl<A: PickerActions> PickerView<A> {
                 .find(|a| a.matches_id(&prof.app_id) || a.matches_name(&prof.app_id))?;
             self.icons.get(&parent.id)
         });
+        let radius: f32 = if size >= 40.0 { 11.0 } else { 9.0 };
+        let image_radius = (radius - 4.0).max(4.0);
         if let Some(icon) = resolved_icon {
             div()
                 .size(px(size))
-                .rounded(px(9.))
+                .rounded(px(radius))
                 .bg(pal.subtle_bg)
                 .border_1()
                 .border_color(pal.border_subtle)
@@ -1140,12 +1238,16 @@ impl<A: PickerActions> PickerView<A> {
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .child(img(icon.clone()).size(px(size - 6.)).rounded(px(5.)))
+                .child(
+                    img(icon.clone())
+                        .size(px(size - 6.))
+                        .rounded(px(image_radius)),
+                )
                 .into_any_element()
         } else {
             div()
                 .size(px(size))
-                .rounded(px(9.))
+                .rounded(px(radius))
                 .bg(pal.subtle_bg)
                 .border_1()
                 .border_color(pal.border)
@@ -1210,137 +1312,198 @@ impl<A: PickerActions> PickerView<A> {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let slots: Vec<AppEntry> = vis.apps.iter().take(8).cloned().collect();
+        let slots: Vec<AppEntry> = vis.apps.iter().take(PIE_MAX_SLOTS).cloned().collect();
         let slot_count = slots.len().max(1);
-        let wheel_size = 344.0_f32;
-        let center = wheel_size / 2.0;
-        let ring_r = 118.0_f32;
-        let node_w = 82.0_f32;
-        let node_h = 68.0_f32;
-
-        let active_idx = self.hovered_idx.unwrap_or(self.selected_idx);
+        let active_idx = self
+            .hovered_idx
+            .unwrap_or(self.selected_idx)
+            .min(slots.len().saturating_sub(1));
         let active_app = slots.get(active_idx);
+        let center = PIE_WHEEL_SIZE / 2.0;
+        let node_w = 86.0_f32;
+        let node_h = 46.0_f32;
+
+        let click_ids: Vec<String> = slots.iter().map(|app| app.id.clone()).collect();
+        let hover_bounds = self.pie_bounds.clone();
+        let click_bounds = self.pie_bounds.clone();
+        let paint_active = active_idx;
+        let paint_pal = pal;
+
+        let wheel_canvas = canvas(
+            {
+                let bounds_slot = self.pie_bounds.clone();
+                move |bounds, _window, _cx| {
+                    bounds_slot.set(bounds);
+                }
+            },
+            move |bounds, (), window, _cx| {
+                let center_x = bounds.origin.x.as_f32() + center;
+                let center_y = bounds.origin.y.as_f32() + center;
+                // 先绘制全部未激活扇区，再单独绘制激活扇区，避免相邻扇区描边相互覆盖。
+                for i in 0..slot_count {
+                    if i == paint_active {
+                        continue;
+                    }
+                    let (start, end) = pie_sector_angles(i, slot_count);
+                    if let Some(path) = pie_sector_path(
+                        center_x,
+                        center_y,
+                        PIE_INNER_RADIUS,
+                        PIE_OUTER_RADIUS,
+                        start,
+                        end,
+                        None,
+                    ) {
+                        window.paint_path(path, paint_pal.surface_bg);
+                    }
+                    if let Some(stroke) = pie_sector_path(
+                        center_x,
+                        center_y,
+                        PIE_INNER_RADIUS,
+                        PIE_OUTER_RADIUS,
+                        start,
+                        end,
+                        Some(1.25),
+                    ) {
+                        window.paint_path(stroke, paint_pal.border);
+                    }
+                }
+                if active_idx < slot_count {
+                    let (start, end) = pie_sector_angles(active_idx, slot_count);
+                    let active_outer = PIE_OUTER_RADIUS + 3.0;
+                    if let Some(path) = pie_sector_path(
+                        center_x,
+                        center_y,
+                        PIE_INNER_RADIUS,
+                        active_outer,
+                        start,
+                        end,
+                        None,
+                    ) {
+                        window.paint_path(path, paint_pal.subtle_bg);
+                    }
+                    if let Some(stroke) = pie_sector_path(
+                        center_x,
+                        center_y,
+                        PIE_INNER_RADIUS,
+                        active_outer,
+                        start,
+                        end,
+                        Some(1.5),
+                    ) {
+                        window.paint_path(stroke, paint_pal.primary_bg);
+                    }
+                    let mid = (start + end) / 2.0;
+                    if let Some(pointer) = pie_pointer_path(center_x, center_y, mid) {
+                        window.paint_path(pointer, paint_pal.primary_bg.opacity(0.65));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .size(px(PIE_WHEEL_SIZE));
 
         let mut wheel = div()
+            .id("picker-pie-wheel")
             .relative()
-            .size(px(wheel_size))
-            .rounded(px(wheel_size / 2.0))
-            .bg(pal.subtle_bg)
-            .border_1()
-            .border_color(pal.border);
+            .size(px(PIE_WHEEL_SIZE))
+            .cursor_pointer()
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                if let Some(idx) = pie_sector_hit_test(ev.position, hover_bounds.get(), slot_count)
+                    && (this.selected_idx != idx || this.hovered_idx != Some(idx))
+                {
+                    this.selected_idx = idx;
+                    this.hovered_idx = Some(idx);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                let Some(pos) = ev.mouse_position() else {
+                    return;
+                };
+                if let Some(idx) = pie_sector_hit_test(pos, click_bounds.get(), slot_count)
+                    && let Some(app_id) = click_ids.get(idx)
+                {
+                    this.handle_item_click(idx, app_id.clone(), true, window, cx);
+                }
+            }))
+            .child(wheel_canvas);
 
         for (i, app) in slots.iter().enumerate() {
-            let angle = (i as f32) * (std::f32::consts::TAU / slot_count as f32)
-                - std::f32::consts::FRAC_PI_2;
-            let nx = center + ring_r * angle.cos() - node_w / 2.0;
-            let ny = center + ring_r * angle.sin() - node_h / 2.0;
+            let (start, end) = pie_sector_angles(i, slot_count);
+            let mid = (start + end) / 2.0;
+            let nx = center + PIE_LABEL_RADIUS * mid.cos() - node_w / 2.0;
+            let ny = center + PIE_LABEL_RADIUS * mid.sin() - node_h / 2.0;
             let is_active = i == active_idx;
-            let app_id = app.id.clone();
 
             wheel = wheel.child(
                 div()
-                    .id(("pie-slot", i))
                     .absolute()
                     .left(px(nx))
                     .top(px(ny))
                     .w(px(node_w))
                     .h(px(node_h))
-                    .rounded(px(14.))
-                    .px(px(6.))
-                    .py(px(6.))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .tooltip({
-                        let tip = format!("{} — 单击直接打开", app.name);
-                        move |window, cx| pylaios_tooltip(tip.clone(), window, cx)
-                    })
-                    .bg(if is_active {
-                        pal.primary_bg
-                    } else {
-                        pal.surface_bg
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        pal.primary_bg
-                    } else {
-                        pal.border
-                    })
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if this.hovered_idx != Some(i) {
-                            this.hovered_idx = Some(i);
-                            cx.notify();
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.handle_item_click(i, app_id.clone(), true, window, cx);
-                    }))
-                    .child(self.render_app_icon(app, 30.0, pal))
+                    .gap(px(3.))
+                    .child(self.render_app_icon(app, 28.0, pal))
                     .child(
                         div()
                             .w_full()
                             .text_center()
-                            .text_size(px(11.))
+                            .text_size(px(10.5))
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_active {
-                                pal.primary_fg
-                            } else {
                                 pal.ink_primary
+                            } else {
+                                pal.ink_secondary
                             })
                             .child(app.name.clone()),
                     ),
             );
         }
 
-        // 悬浮中心 Hub 读数盘
-        let hub_size = 114.0_f32;
-        let hub_pos = (wheel_size - hub_size) / 2.0;
+        let hub_pos = (PIE_WHEEL_SIZE - PIE_HUB_SIZE) / 2.0;
         let hub_subtitle = if vis.is_searching {
             format!("{} 个匹配", slots.len())
-        } else if self.show_all_apps {
-            format!("全部 {} 个", slots.len())
+        } else if vis.rec_count == 0 || self.show_all_apps {
+            format!("全部 {} 个应用", vis.apps.len())
         } else {
-            format!("{} 个推荐", slots.len())
+            format!("{} 个推荐", vis.rec_count)
         };
         wheel = wheel.child(
             div()
                 .absolute()
                 .left(px(hub_pos))
                 .top(px(hub_pos))
-                .size(px(hub_size))
-                .rounded(px(hub_size / 2.0))
+                .size(px(PIE_HUB_SIZE))
+                .rounded(px(PIE_HUB_SIZE / 2.0))
                 .bg(pal.surface_bg)
                 .border_1()
                 .border_color(pal.border)
                 .shadow_md()
-                .px(px(10.))
+                .px(px(8.))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(3.))
+                .gap(px(2.))
+                .when_some(active_app, |el, app| {
+                    el.child(self.render_app_icon(app, 28.0, pal))
+                })
                 .child(
                     div()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(99.))
-                        .bg(pal.subtle_bg)
-                        .text_size(px(10.))
-                        .text_color(pal.ink_muted)
-                        .child("单击直开"),
-                )
-                .child(
-                    div()
-                        .text_xs()
+                        .w_full()
+                        .text_center()
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.ink_primary)
-                        .text_center()
                         .truncate()
-                        .w_full()
                         .child(
                             active_app
                                 .map(|a| a.name.clone())
@@ -1349,20 +1512,27 @@ impl<A: PickerActions> PickerView<A> {
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(9.5))
                         .text_color(pal.ink_muted)
                         .child(hub_subtitle),
                 ),
         );
 
+        let hint_label = if active_app.is_some() {
+            format!("滑过扇区即指即开 · Alt+{} 直达", active_idx + 1)
+        } else {
+            "滑过扇区即指即开".to_string()
+        };
+
         let mut wrapper = div()
             .w_full()
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.));
+            .gap(px(6.));
 
         if let Some(parent) = &self.profile_picker_app {
             wrapper = wrapper.child(
@@ -1372,15 +1542,13 @@ impl<A: PickerActions> PickerView<A> {
             );
         }
 
-        wrapper = wrapper.child(wheel);
+        wrapper = wrapper.child(wheel).child(
+            div()
+                .text_size(px(10.5))
+                .text_color(pal.ink_muted)
+                .child(hint_label),
+        );
 
-        if !vis.is_searching && vis.rec_count > 0 && vis.other_count > 0 {
-            wrapper = wrapper.child(div().w(px(220.)).child(self.render_expand_button(
-                vis.other_count,
-                pal,
-                cx,
-            )));
-        }
         wrapper.into_any_element()
     }
 
@@ -1390,7 +1558,13 @@ impl<A: PickerActions> PickerView<A> {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut col = div().w_full().flex_1().min_h_0().flex().flex_col().gap(px(10.));
+        let mut col = div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.));
 
         if let Some(parent) = &self.profile_picker_app {
             col = col.child(self.render_profile_subview_bar(parent, pal, cx));
@@ -1433,16 +1607,17 @@ impl<A: PickerActions> PickerView<A> {
             );
         }
 
+        // 四列紧凑卡片网格（对齐原型 `.app-grid` 与 `.app-card`）。
         let visible_apps = vis.clone();
         let grid = uniform_list(
             "picker-grid-items",
-            vis.apps.len().div_ceil(3),
+            vis.apps.len().div_ceil(4),
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 range
                     .map(|row_idx| {
-                        let mut row = div().w_full().h(px(152.)).pb(px(10.)).flex().gap(px(10.));
-                        for column in 0..3 {
-                            let i = row_idx * 3 + column;
+                        let mut row = div().w_full().h(px(106.)).pb(px(8.)).flex().gap(px(8.));
+                        for column in 0..4 {
+                            let i = row_idx * 4 + column;
                             let Some(app) = visible_apps.apps.get(i) else {
                                 row = row.child(div().flex_1().min_w_0());
                                 continue;
@@ -1463,21 +1638,29 @@ impl<A: PickerActions> PickerView<A> {
                                     .id(("grid-app", i))
                                     .relative()
                                     .flex_1()
+                                    .min_w_0()
                                     .h_full()
-                                    .rounded(px(14.))
-                                    .p(px(12.))
-                                    .bg(pal.surface_bg)
+                                    .rounded(px(12.))
+                                    .px(px(8.))
+                                    .pt(px(11.))
+                                    .pb(px(9.))
+                                    .bg(if is_sel { pal.subtle_bg } else { pal.page_bg })
                                     .border_1()
-                                    .border_color(if is_sel { pal.primary_bg } else { pal.border })
+                                    .border_color(if is_sel { pal.primary_bg } else { pal.page_bg })
                                     .hover(|s| {
-                                        s.bg(pal.hover_bg).border_color(pal.ink_muted).shadow_sm()
+                                        s.bg(pal.hover_bg).border_color(if is_sel {
+                                            pal.primary_bg
+                                        } else {
+                                            pal.accent_border
+                                        })
                                     })
-                                    .active(|s| s.bg(pal.subtle_bg).opacity(0.85))
+                                    .active(|s| s.bg(pal.subtle_bg).opacity(0.88))
                                     .cursor_pointer()
                                     .flex()
                                     .flex_col()
                                     .items_center()
-                                    .gap(px(8.))
+                                    .justify_center()
+                                    .gap(px(7.))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.handle_item_click(
                                             i,
@@ -1491,17 +1674,28 @@ impl<A: PickerActions> PickerView<A> {
                                         el.child(
                                             div()
                                                 .absolute()
-                                                .top(px(7.))
-                                                .left(px(8.))
-                                                .px(px(5.))
-                                                .py(px(1.))
+                                                .top(px(6.))
+                                                .left(px(6.))
+                                                .min_w(px(17.))
+                                                .h(px(17.))
+                                                .px(px(4.))
                                                 .rounded(px(5.))
                                                 .bg(if is_sel {
                                                     pal.primary_bg
                                                 } else {
                                                     pal.subtle_bg
                                                 })
+                                                .border_1()
+                                                .border_color(if is_sel {
+                                                    pal.primary_bg
+                                                } else {
+                                                    pal.border
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if is_sel {
                                                     pal.primary_fg
                                                 } else {
@@ -1515,15 +1709,15 @@ impl<A: PickerActions> PickerView<A> {
                                             div()
                                                 .id(("grid-app-profiles", i))
                                                 .absolute()
-                                                .top(px(7.))
-                                                .right(px(8.))
-                                                .px(px(5.))
+                                                .top(px(6.))
+                                                .right(px(6.))
+                                                .px(px(4.))
                                                 .py(px(1.))
                                                 .rounded(px(5.))
                                                 .bg(pal.success_bg)
                                                 .hover(|s| s.opacity(0.85))
                                                 .cursor_pointer()
-                                                .text_size(px(9.5))
+                                                .text_size(px(9.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.success_text)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1533,34 +1727,30 @@ impl<A: PickerActions> PickerView<A> {
                                                         cx,
                                                     );
                                                 }))
-                                                .child(format!("{prof_cnt} 方案 ▸")),
+                                                .child(format!("{prof_cnt} 方案")),
                                         )
                                     })
                                     .when(prof_cnt == 0 && this.show_all_apps && is_rec, |el| {
                                         el.child(
                                             div()
                                                 .absolute()
-                                                .top(px(7.))
-                                                .right(px(8.))
-                                                .px(px(5.))
+                                                .top(px(6.))
+                                                .right(px(6.))
+                                                .px(px(4.))
                                                 .py(px(1.))
                                                 .rounded(px(5.))
                                                 .bg(pal.subtle_bg)
-                                                .text_size(px(9.5))
+                                                .text_size(px(9.))
                                                 .text_color(pal.ink_muted)
                                                 .child("推荐"),
                                         )
                                     })
-                                    .child(
-                                        div()
-                                            .mt(px(4.))
-                                            .child(this.render_app_icon(app, 38.0, pal)),
-                                    )
+                                    .child(this.render_app_icon(app, 42.0, pal))
                                     .child(
                                         div()
                                             .w_full()
                                             .text_center()
-                                            .text_xs()
+                                            .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.ink_primary)
                                             .truncate()
@@ -1921,6 +2111,13 @@ impl<A: PickerActions> Render for PickerView<A> {
         if self.selected_idx >= vis.apps.len() && !vis.apps.is_empty() {
             self.selected_idx = 0;
         }
+        if self.layout == PickerLayout::Pie
+            && self.profile_picker_app.is_none()
+            && !vis.apps.is_empty()
+            && self.selected_idx >= vis.apps.len().min(PIE_MAX_SLOTS)
+        {
+            self.selected_idx = 0;
+        }
 
         let target_ext = self.target_ext.clone();
         let count_hint = if self.target_count > 1 {
@@ -1986,16 +2183,35 @@ impl<A: PickerActions> Render for PickerView<A> {
                     return;
                 }
                 match key {
-                    "down" => {
-                        this.selected_idx = (this.selected_idx + 1) % vis.apps.len();
+                    "down" | "up" => {
+                        let in_profile = this.profile_picker_app.is_some();
+                        let is_pie = this.layout == PickerLayout::Pie && !in_profile;
+                        let is_grid = this.layout == PickerLayout::Grid && !in_profile;
+                        let nav_len = if is_pie {
+                            vis.apps.len().min(PIE_MAX_SLOTS)
+                        } else {
+                            vis.apps.len()
+                        };
+                        let step = if is_grid { 4.min(nav_len) } else { 1 };
+                        if key == "down" {
+                            this.selected_idx = (this.selected_idx + step) % nav_len;
+                        } else {
+                            this.selected_idx = (this.selected_idx + nav_len - step) % nav_len;
+                        }
+                        this.hovered_idx = None;
                         cx.notify();
                     }
-                    "up" => {
-                        this.selected_idx = if this.selected_idx == 0 {
-                            vis.apps.len() - 1
+                    "left" | "right"
+                        if this.layout == PickerLayout::Grid
+                            && this.profile_picker_app.is_none() =>
+                    {
+                        let nav_len = vis.apps.len();
+                        this.selected_idx = if key == "right" {
+                            (this.selected_idx + 1) % nav_len
                         } else {
-                            this.selected_idx - 1
+                            (this.selected_idx + nav_len - 1) % nav_len
                         };
+                        this.hovered_idx = None;
                         cx.notify();
                     }
                     "enter" => {
@@ -2500,8 +2716,7 @@ where
     F: FnOnce() -> Result<(PickerInit, A), String> + Send + 'static,
 {
     let payload = std::thread::spawn(loader);
-    let error_slot: Arc<std::sync::Mutex<Option<String>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let error_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let error_writer = Arc::clone(&error_slot);
 
     gpui_kit::application()
@@ -2803,5 +3018,80 @@ mod tests {
         );
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].id, "app:wt");
+    }
+
+    #[::core::prelude::v1::test]
+    fn pie_hit_test_matches_sector_midpoints_and_rejects_gaps() {
+        let bounds = Bounds::new(
+            point(px(10.), px(20.)),
+            size(px(PIE_WHEEL_SIZE), px(PIE_WHEEL_SIZE)),
+        );
+        let center_x = 10.0 + PIE_WHEEL_SIZE / 2.0;
+        let center_y = 20.0 + PIE_WHEEL_SIZE / 2.0;
+        for count in [2usize, 4, 8] {
+            let span = std::f32::consts::TAU / count as f32;
+            for i in 0..count {
+                let (start, end) = pie_sector_angles(i, count);
+                let mid = (start + end) / 2.0;
+                let midpoint = point(
+                    px(center_x + PIE_LABEL_RADIUS * mid.cos()),
+                    px(center_y + PIE_LABEL_RADIUS * mid.sin()),
+                );
+                assert_eq!(pie_sector_hit_test(midpoint, bounds, count), Some(i));
+
+                let boundary = i as f32 * span - std::f32::consts::FRAC_PI_2;
+                let gap = point(
+                    px(center_x + PIE_LABEL_RADIUS * boundary.cos()),
+                    px(center_y + PIE_LABEL_RADIUS * boundary.sin()),
+                );
+                assert_eq!(pie_sector_hit_test(gap, bounds, count), None);
+            }
+        }
+        assert_eq!(
+            pie_sector_hit_test(point(px(center_x), px(center_y)), bounds, 8),
+            None
+        );
+        assert_eq!(
+            pie_sector_hit_test(
+                point(px(center_x + PIE_OUTER_RADIUS + 8.0), px(center_y)),
+                bounds,
+                8
+            ),
+            None
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn pie_sector_paths_build_for_single_and_full_wheels() {
+        for count in [1usize, 2, 8] {
+            for i in 0..count {
+                let (start, end) = pie_sector_angles(i, count);
+                assert!(
+                    pie_sector_path(
+                        0.0,
+                        0.0,
+                        PIE_INNER_RADIUS,
+                        PIE_OUTER_RADIUS,
+                        start,
+                        end,
+                        None,
+                    )
+                    .is_some()
+                );
+                assert!(
+                    pie_sector_path(
+                        0.0,
+                        0.0,
+                        PIE_INNER_RADIUS,
+                        PIE_OUTER_RADIUS,
+                        start,
+                        end,
+                        Some(1.25),
+                    )
+                    .is_some()
+                );
+            }
+        }
+        assert!(pie_pointer_path(0.0, 0.0, 0.0).is_some());
     }
 }
