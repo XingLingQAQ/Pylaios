@@ -5,6 +5,10 @@ use std::path::Path;
 
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/XingLingQAQ/Pylaios/releases/latest";
+/// GitHub Releases Atom 源：不消耗 API 速率配额，作为更新检查的首选来源。
+pub const GITHUB_RELEASES_ATOM_URL: &str = "https://github.com/XingLingQAQ/Pylaios/releases.atom";
+const GITHUB_RELEASES_DOWNLOAD_BASE: &str =
+    "https://github.com/XingLingQAQ/Pylaios/releases/download";
 
 /// 检查更新返回的结构化版本信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,9 +96,219 @@ pub fn parse_sha256sums(content: &str, target_filename: &str) -> Option<String> 
     None
 }
 
+/// 解码 XML/HTML 命名实体与数字实体（用于解析 GitHub Releases Atom 内容）。
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let mut consumed = false;
+        if let Some(semi) = after.find(';').filter(|&pos| pos <= 12) {
+            let entity = &after[1..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| {
+                        entity
+                            .strip_prefix('#')
+                            .and_then(|dec| dec.parse::<u32>().ok())
+                    })
+                    .and_then(char::from_u32),
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                consumed = true;
+            }
+        }
+        if !consumed {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 去除 HTML 标签并按块级元素换行，生成适合更新卡片展示的纯文本说明。
+fn html_to_plain_text(html: &str) -> String {
+    let mut plain = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag = String::new();
+    for ch in html.chars() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let trimmed = tag.trim().trim_start_matches('/');
+                let name = trimmed
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_block = matches!(
+                    name.as_str(),
+                    "br" | "p"
+                        | "li"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "div"
+                        | "tr"
+                        | "pre"
+                        | "ul"
+                        | "ol"
+                );
+                if is_block && !plain.ends_with('\n') {
+                    plain.push('\n');
+                }
+                tag.clear();
+            } else {
+                tag.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+        } else {
+            plain.push(ch);
+        }
+    }
+    decode_xml_entities(&plain)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 提取 XML 中指定标签的首个文本内容（要求标签不带命名空间前缀）。
+fn extract_xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let start = xml.find(&open_prefix)?;
+    let after_open = &xml[start + open_prefix.len()..];
+    let gt = after_open.find('>')?;
+    let content = &after_open[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = content.find(&close)?;
+    Some(&content[..end])
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(decode_xml_entities(&rest[..end]))
+}
+
+/// 解析 GitHub Releases Atom 源的首个条目，并按发布资产命名约定构造安装包/校验文件地址。
+/// Atom 源不经过 GitHub REST API，不受未认证 60 次/小时限流影响（代理共享出口 IP 时尤其关键）。
+pub fn parse_latest_release_atom(
+    xml: &str,
+    current_version: &str,
+    prefer_setup: bool,
+) -> Result<UpdateInfo, BridgeError> {
+    let entry = extract_xml_element(xml, "entry").ok_or_else(|| BridgeError::Win32 {
+        op: "parse_release_atom",
+        detail: "GitHub Releases Atom 源中没有发布条目".to_string(),
+    })?;
+    let link_start = entry.find("<link").ok_or_else(|| BridgeError::Win32 {
+        op: "parse_release_atom",
+        detail: "GitHub Releases Atom 条目缺少发布页链接".to_string(),
+    })?;
+    let link_rest = &entry[link_start..];
+    let link_end = link_rest.find('>').unwrap_or(link_rest.len());
+    let link_tag = &link_rest[..=link_end.min(link_rest.len() - 1)];
+    let release_url = extract_xml_attr(link_tag, "href")
+        .filter(|href| href.contains("/releases/tag/"))
+        .ok_or_else(|| BridgeError::Win32 {
+            op: "parse_release_atom",
+            detail: "GitHub Releases Atom 条目缺少有效的发布页链接".to_string(),
+        })?;
+    let tag = release_url
+        .split("/releases/tag/")
+        .nth(1)
+        .and_then(|tail| tail.split(['/', '?', '#']).next())
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| BridgeError::Win32 {
+            op: "parse_release_atom",
+            detail: "无法从 GitHub Releases Atom 条目中解析版本标签".to_string(),
+        })?
+        .to_string();
+
+    let notes = extract_xml_element(entry, "content")
+        .map(|raw| html_to_plain_text(&decode_xml_entities(raw)))
+        .unwrap_or_default();
+
+    let arch = current_arch_tag();
+    let setup_name = format!("pylaios-{tag}-{arch}-setup.exe");
+    let portable_name = format!("pylaios-{tag}-{arch}.exe");
+    let asset_name = if prefer_setup {
+        setup_name
+    } else {
+        portable_name
+    };
+    let asset_url = format!("{GITHUB_RELEASES_DOWNLOAD_BASE}/{tag}/{asset_name}");
+    let checksums_url = Some(format!(
+        "{GITHUB_RELEASES_DOWNLOAD_BASE}/{tag}/SHA256SUMS.txt"
+    ));
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(current_version, &latest_version);
+
+    Ok(UpdateInfo {
+        current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
+        latest_version,
+        tag_name: tag,
+        release_url,
+        notes,
+        asset_name,
+        asset_url,
+        checksums_url,
+        has_update,
+    })
+}
+
 /// 查询 GitHub Releases 最新版本并匹配当前架构的安装包或便携版资产。
+/// 首选 Releases Atom 源（无 API 限流）；失败时回退 GitHub REST API 获取完整资产列表。
 #[cfg(windows)]
 pub fn check_latest_release(
+    current_version: &str,
+    prefer_setup: bool,
+) -> Result<UpdateInfo, BridgeError> {
+    let atom_result = http_get_bytes(
+        GITHUB_RELEASES_ATOM_URL,
+        &[("Accept", "application/atom+xml")],
+    )
+    .and_then(|body| {
+        let text = String::from_utf8_lossy(&body);
+        parse_latest_release_atom(&text, current_version, prefer_setup)
+    });
+    match atom_result {
+        Ok(info) => Ok(info),
+        Err(atom_err) => match check_latest_release_from_api(current_version, prefer_setup) {
+            Ok(info) => Ok(info),
+            Err(api_err) => Err(BridgeError::Win32 {
+                op: "check_latest_release",
+                detail: format!(
+                    "GitHub Releases Atom 源检查失败（{atom_err}），REST API 回退也失败（{api_err}）"
+                ),
+            }),
+        },
+    }
+}
+
+#[cfg(windows)]
+fn check_latest_release_from_api(
     current_version: &str,
     prefer_setup: bool,
 ) -> Result<UpdateInfo, BridgeError> {
@@ -106,10 +320,11 @@ pub fn check_latest_release(
         ],
     )?;
 
-    let release: GithubRelease = serde_json::from_slice(&body).map_err(|err| BridgeError::Win32 {
-        op: "parse_github_release",
-        detail: format!("解析 GitHub Release JSON 失败: {err}"),
-    })?;
+    let release: GithubRelease =
+        serde_json::from_slice(&body).map_err(|err| BridgeError::Win32 {
+            op: "parse_github_release",
+            detail: format!("解析 GitHub Release JSON 失败: {err}"),
+        })?;
 
     let arch = current_arch_tag();
     let tag = release.tag_name.trim().to_string();
@@ -186,10 +401,13 @@ pub fn download_and_apply_update(
             detail: "目标 Release 中未找到适配当前架构的更新安装包".to_string(),
         });
     }
-    let checksums_url = info.checksums_url.as_deref().ok_or_else(|| BridgeError::Win32 {
-        op: "verify_checksum",
-        detail: "版本校验信息缺失，为安全起见已取消自动更新".to_string(),
-    })?;
+    let checksums_url = info
+        .checksums_url
+        .as_deref()
+        .ok_or_else(|| BridgeError::Win32 {
+            op: "verify_checksum",
+            detail: "版本校验信息缺失，为安全起见已取消自动更新".to_string(),
+        })?;
 
     // 1. 拉取 SHA256SUMS.txt 并提取预期哈希
     let sums_bytes = http_get_bytes(checksums_url, &[])?;
@@ -225,19 +443,13 @@ pub fn download_and_apply_update(
     if !is_portable && crate::installer::is_setup_binary_name(&download_path) {
         spawn_silent_setup(&download_path)?;
         Ok(UpdateApplyResult {
-            message: format!(
-                "校验通过，正在升级至 v{} 并重启服务…",
-                info.latest_version
-            ),
+            message: format!("校验通过，正在升级至 v{} 并重启服务…", info.latest_version),
             should_exit_app: true,
         })
     } else {
         schedule_portable_replace(&download_path, current_exe)?;
         Ok(UpdateApplyResult {
-            message: format!(
-                "校验通过，正在更新至 v{} 并自动重启…",
-                info.latest_version
-            ),
+            message: format!("校验通过，正在更新至 v{} 并自动重启…", info.latest_version),
             should_exit_app: true,
         })
     }
@@ -310,10 +522,12 @@ struct ParsedHttpsUrl {
 
 #[cfg(windows)]
 fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, BridgeError> {
-    let rest = url.strip_prefix("https://").ok_or_else(|| BridgeError::Win32 {
-        op: "parse_https_url",
-        detail: format!("仅允许通过 HTTPS 访问更新资源: {url}"),
-    })?;
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| BridgeError::Win32 {
+            op: "parse_https_url",
+            detail: format!("仅允许通过 HTTPS 访问更新资源: {url}"),
+        })?;
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
@@ -528,10 +742,11 @@ fn winhttp_fetch(
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
         WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest,
+        WinHttpSendRequest, WinHttpSetOption,
     };
     use windows::core::PCWSTR;
 
@@ -560,6 +775,22 @@ fn winhttp_fetch(
         return Err(BridgeError::Win32 {
             op: "WinHttpOpen",
             detail: std::io::Error::last_os_error().to_string(),
+        });
+    }
+
+    // GitHub Release 资产下载会先返回 302 跳转到 objects.githubusercontent.com；显式允许跟随重定向。
+    let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS.to_ne_bytes();
+    if let Err(err) = unsafe {
+        WinHttpSetOption(
+            Some(session as *const std::ffi::c_void),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_policy),
+        )
+    } {
+        let _ = unsafe { WinHttpCloseHandle(session) };
+        return Err(BridgeError::Win32 {
+            op: "WinHttpSetOption",
+            detail: err.to_string(),
         });
     }
 
@@ -713,6 +944,47 @@ mod tests {
         assert!(is_newer_version("0.1.9", "0.2.0"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn parses_release_atom_and_builds_asset_urls() {
+        let xml = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.1.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/XingLingQAQ/Pylaios/releases/tag/v0.1.1"/>
+    <title>Pylaios v0.1.1</title>
+    <content type="html">&lt;h2&gt;更新内容&lt;/h2&gt;
+&lt;ul&gt;
+&lt;li&gt;支持系统代理 &amp;amp; 环境变量代理&lt;/li&gt;
+&lt;/ul&gt;</content>
+  </entry>
+</feed>"#;
+        let info = parse_latest_release_atom(xml, "0.1.0", true).unwrap();
+        assert_eq!(info.tag_name, "v0.1.1");
+        assert_eq!(info.latest_version, "0.1.1");
+        assert!(info.has_update);
+        assert_eq!(
+            info.release_url,
+            "https://github.com/XingLingQAQ/Pylaios/releases/tag/v0.1.1"
+        );
+        assert_eq!(
+            info.asset_name,
+            format!("pylaios-v0.1.1-{}-setup.exe", current_arch_tag())
+        );
+        assert!(info.asset_url.ends_with(&info.asset_name));
+        assert_eq!(
+            info.checksums_url.as_deref(),
+            Some("https://github.com/XingLingQAQ/Pylaios/releases/download/v0.1.1/SHA256SUMS.txt")
+        );
+        assert!(info.notes.contains("更新内容"));
+        assert!(info.notes.contains("支持系统代理 & 环境变量代理"));
+
+        let portable = parse_latest_release_atom(xml, "0.1.1", false).unwrap();
+        assert_eq!(
+            portable.asset_name,
+            format!("pylaios-v0.1.1-{}.exe", current_arch_tag())
+        );
+        assert!(!portable.has_update);
     }
 
     #[test]
