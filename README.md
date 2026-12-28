@@ -15,7 +15,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20GPUI-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
-[Download Latest](https://github.com/XingLingQAQ/Pylaios/releases/latest) · [Key Features](#key-features) · [Download & Install](#download--install) · [CLI Reference](#command-line-reference) · [Architecture](#architecture) · [Build from Source](#build-from-source)
+[Download Latest](https://github.com/XingLingQAQ/Pylaios/releases/latest) · [Key Features](#key-features) · [Screenshots](#screenshots) · [Download & Install](#download--install) · [CLI Reference](#command-line-reference) · [Architecture](#architecture) · [Build from Source](#build-from-source)
 
 </div>
 
@@ -33,14 +33,51 @@ Pylaios replaces Windows' fragmented "Open with" flow with a single, GPU-acceler
   - Pure `HKCU` COM takeover (`{e44e9428-bdbc-4987-a099-40dc8fd255e7}`) for system "Open with" and unknown extensions, with one-click fallback to native `OpenWith.exe`;
   - Classic Explorer context menu (files, folders, directory background) and optional Windows 11 top-level modern context menu (`IExplorerCommand` + Sparse MSIX);
   - Automatic `HKCU` extension association for unconditional file rules while preserving original file-type icons and restoring prior defaults/MRU on rule removal;
-  - Global hotkey (default `Alt+Shift+O`), system tray daemon, and login autostart.
+  - Global hotkey (default `Alt+O`), system tray daemon, and login autostart.
 - **Native GPUI Installer, Verified Auto-Update & Portable Mode**: Single-binary self-contained setup wizard (`pylaios-vX.Y.Z-<arch>-setup.exe`) with install, in-place upgrade, silent `/S` deployment, Start Menu shortcut, and clean uninstallation; built-in Update Center checks GitHub Releases and verifies `SHA256SUMS.txt` before applying updates automatically. Place a `.portable` marker file next to `pylaios.exe` to store all config and SQLite data locally.
+
+## Screenshots
+
+All screenshots are captured from a live **Pylaios v0.1.1** installation on Windows 11, using the real indexed application library, real routing rules, and the pre-warmed picker.
+
+<p align="center">
+  <img src="docs/screenshots/picker-list.png" alt="Pylaios picker — list layout, light theme" width="608">
+</p>
+<p align="center"><sub><b>Picker — List layout (light theme).</b> Real application icons, Pinyin search, per-app Alt+digit shortcuts, and administrator elevation / default-open actions.</sub></p>
+
+### Picker Layouts & Themes
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/screenshots/picker-grid.png" alt="Pylaios picker — grid layout" width="260"><br><sub>Grid layout — large icons with arrow-key navigation</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/picker-pie.png" alt="Pylaios picker — radial wheel layout" width="260"><br><sub>8-sector radial wheel — hover to preview, click to launch</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/picker-dark.png" alt="Pylaios picker — dark theme" width="260"><br><sub>Dark theme — low-glare finish</sub></td>
+  </tr>
+</table>
+
+### Management Console
+
+<p align="center">
+  <img src="docs/screenshots/console-apps.png" alt="Pylaios management console — Apps library" width="860">
+</p>
+<p align="center"><sub><b>Apps library</b> — one-click launch, app editing and multi-launch profiles, searchable categories, and live takeover status.</sub></p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/screenshots/console-rules.png" alt="Pylaios management console — routing rules" width="420"><br><sub>Routing rules — declarative file & URL rules with priorities</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/console-history.png" alt="Pylaios management console — open history" width="420"><br><sub>Open history — re-launch recent apps or turn a record into a rule</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/screenshots/console-settings.png" alt="Pylaios management console — integration & settings" width="420"><br><sub>Integration & settings — HKCU takeover, trust folders, themes, layouts</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/console-update.png" alt="Pylaios management console — software update" width="420"><br><sub>Software update — verified update check with proxy support</sub></td>
+  </tr>
+</table>
 
 ## Footprint & Performance
 
 | Metric | Pylaios (Release, LTO) |
 | :--- | :---: |
-| Single executable size (`pylaios.exe`, all-in-one) | **~13.7 MB** |
+| Single executable size (`pylaios.exe`, all-in-one) | **~13.8 MB** |
 | Background daemon idle working set | **~1.1 MB** |
 | Pre-warmed `picker-host` idle working set | **~12.7 MB** |
 | Idle CPU usage | **0%** |
@@ -65,10 +102,10 @@ Grab the latest release from [GitHub Releases](https://github.com/XingLingQAQ/Py
 
 ```powershell
 # Silent install to default directory (%LOCALAPPDATA%\Programs\Pylaios)
-.\pylaios-v0.1.0-x64-setup.exe /S
+.\pylaios-v0.1.1-x64-setup.exe /S
 
 # Custom directory without autostart
-.\pylaios-v0.1.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+.\pylaios-v0.1.1-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
 
 # Silent uninstall (preserves %APPDATA%\Pylaios unless --purge-data is passed)
 pylaios uninstall --silent

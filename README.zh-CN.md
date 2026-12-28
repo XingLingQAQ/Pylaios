@@ -15,7 +15,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20GPUI-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
-[下载最新版](https://github.com/XingLingQAQ/Pylaios/releases/latest) · [核心特性](#核心特性) · [下载与安装](#下载与安装) · [命令行速查](#命令行速查) · [项目架构](#项目架构) · [从源码构建](#从源码构建)
+[下载最新版](https://github.com/XingLingQAQ/Pylaios/releases/latest) · [核心特性](#核心特性) · [界面实机截图](#界面实机截图) · [下载与安装](#下载与安装) · [命令行速查](#命令行速查) · [项目架构](#项目架构) · [从源码构建](#从源码构建)
 
 </div>
 
@@ -33,14 +33,51 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
   - 当前用户级 COM 覆盖（`{e44e9428-bdbc-4987-a099-40dc8fd255e7}`）接管系统「打开方式」与未知后缀，内置原生 `OpenWith.exe` 兜底；
   - 传统右键菜单（文件、文件夹、目录空白处）与可选 Windows 11 一级现代右键菜单扩展（`IExplorerCommand` + Sparse MSIX）；
   - 无附加条件文件规则自动接管对应扩展名，同时保留原文件类型图标并在规则变更/删除时自动恢复原默认程序与 MRU；
-  - 托盘常驻、可配置全局快捷键（默认 `Alt+Shift+O`）与开机自启。
+  - 托盘常驻、可配置全局快捷键（默认 `Alt+O`）与开机自启。
 - **原生 GPUI 安装器、SHA-256 校验自动更新与便携模式**：单文件自托管安装向导（`pylaios-vX.Y.Z-<arch>-setup.exe`）集安装、原地升级、静默 `/S` 部署、开始菜单快捷方式与完整卸载还原于一体；内置更新中心支持启动自动检查 GitHub Releases 并在严格校验 `SHA256SUMS.txt` 后一键自动升级；在 `pylaios.exe` 同目录放置 `.portable` 文件即自动切换便携模式。
+
+## 界面实机截图
+
+以下截图均采集自 Windows 11 上真实运行的 **Pylaios v0.1.1**，使用真实索引的应用库、真实路由规则与预热选择器。
+
+<p align="center">
+  <img src="docs/screenshots/picker-list.png" alt="Pylaios 选择器 — 列表布局浅色主题" width="608">
+</p>
+<p align="center"><sub><b>选择器 · 列表布局（浅色主题）</b> — 真实应用图标、拼音检索、应用内 Alt+数字直达，以及管理员提权 / 系统默认方式。</sub></p>
+
+### 选择器布局与主题
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/screenshots/picker-grid.png" alt="Pylaios 选择器 — 卡片网格布局" width="260"><br><sub>卡片网格布局 — 大图标与方向键导航</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/picker-pie.png" alt="Pylaios 选择器 — 轮盘布局" width="260"><br><sub>8 扇区轮盘布局 — 悬停预览，单击直开</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/picker-dark.png" alt="Pylaios 选择器 — 深色主题" width="260"><br><sub>深色主题 — 低眩光观感</sub></td>
+  </tr>
+</table>
+
+### 管理后台
+
+<p align="center">
+  <img src="docs/screenshots/console-apps.png" alt="Pylaios 管理后台 — 应用库" width="860">
+</p>
+<p align="center"><sub><b>应用库</b> — 一键启动、编辑应用参数与多启动方案、分类筛选，以及实时查看接管状态。</sub></p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/screenshots/console-rules.png" alt="Pylaios 管理后台 — 路由规则" width="420"><br><sub>路由规则 — 带优先级的声明式文件与网址规则</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/console-history.png" alt="Pylaios 管理后台 — 打开记录" width="420"><br><sub>打开记录 — 再次启动或直接将记录转为规则</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/screenshots/console-settings.png" alt="Pylaios 管理后台 — 集成与设置" width="420"><br><sub>集成与设置 — HKCU 接管、信任目录、主题与选择器布局</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/console-update.png" alt="Pylaios 管理后台 — 软件更新" width="420"><br><sub>软件更新 — 支持代理的校验更新检查</sub></td>
+  </tr>
+</table>
 
 ## 体积与资源占用
 
 | 指标 | Pylaios（Release + LTO） |
 | :--- | :---: |
-| 单一可执行文件体积（`pylaios.exe` 全功能合一） | **约 13.7 MB** |
+| 单一可执行文件体积（`pylaios.exe` 全功能合一） | **约 13.8 MB** |
 | 后台守护进程空闲工作集 | **约 1.1 MB** |
 | 预热选择器宿主（`picker-host`）空闲工作集 | **约 12.7 MB** |
 | 空闲 CPU 占用 | **0%** |
@@ -65,10 +102,10 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
 
 ```powershell
 # 静默安装到默认目录（%LOCALAPPDATA%\Programs\Pylaios）
-.\pylaios-v0.1.0-x64-setup.exe /S
+.\pylaios-v0.1.1-x64-setup.exe /S
 
 # 自定义安装目录且关闭开机自启
-.\pylaios-v0.1.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+.\pylaios-v0.1.1-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
 
 # 静默卸载（默认保留 %APPDATA%\Pylaios 配置，追加 --purge-data 一并清理）
 pylaios uninstall --silent
