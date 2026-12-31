@@ -159,7 +159,13 @@ enum Commands {
         /// 安装完成后不自动拉起守护进程
         #[arg(long)]
         no_launch: bool,
+        /// 内置更新器在安装成功后恢复管理面板，普通静默部署不弹窗。
+        #[arg(long, hide = true, requires = "silent")]
+        reopen_console: bool,
     },
+    /// 由已校验的单文件更新包接替旧进程。
+    #[command(hide = true)]
+    ApplyPortableUpdate { target: PathBuf, parent: u32 },
     /// 启动 Pylaios 原生卸载向导（也支持 `--silent` 静默卸载）
     Uninstall {
         /// 无界面静默卸载
@@ -177,12 +183,11 @@ enum Commands {
     },
 }
 
-fn resolve_storage() -> Result<(PathBuf, StoragePaths)> {
-    let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+fn resolve_storage(exe: &Path) -> Result<StoragePaths> {
     let exe_dir = exe.parent().context("无法解析可执行文件所在目录")?;
     let paths = StoragePaths::resolve(exe_dir)?;
     paths.ensure_dirs()?;
-    Ok((exe, paths))
+    Ok(paths)
 }
 
 #[cfg(windows)]
@@ -294,13 +299,13 @@ fn main() -> Result<()> {
                 s.eq_ignore_ascii_case("-Embedding") || s.eq_ignore_ascii_case("/Embedding")
             })
         });
+    let exe_path = std::env::current_exe().context("获取当前可执行文件路径失败")?;
     if is_com_embedding {
-        let (exe_path, paths) = resolve_storage()?;
+        let paths = resolve_storage(&exe_path)?;
         return run_com_embedding(&exe_path, &paths);
     }
 
     attach_parent_console_if_cli(&raw_args);
-    let (exe_path, paths) = resolve_storage()?;
 
     // 兼容 Windows 经典安装器习惯：`Pylaios-Setup.exe /S` 或双击 `Pylaios-Setup.exe`
     let is_setup_exe = pylaios_win_bridge::is_setup_binary_name(&exe_path);
@@ -332,6 +337,12 @@ fn main() -> Result<()> {
     };
     let cli = Cli::parse_from(normalized_args);
 
+    // 便携更新助手位于临时目录，不应按该目录推断存储模式或创建安装版数据目录。
+    if let Some(Commands::ApplyPortableUpdate { target, parent }) = &cli.command {
+        return setup_flow::apply_portable_update(&exe_path, target, *parent);
+    }
+    let paths = resolve_storage(&exe_path)?;
+
     let default_cmd = if is_setup_exe {
         Commands::Setup {
             silent: false,
@@ -340,6 +351,7 @@ fn main() -> Result<()> {
             no_menu: false,
             no_autostart: false,
             no_launch: false,
+            reopen_console: false,
         }
     } else {
         Commands::Console
@@ -440,6 +452,7 @@ fn main() -> Result<()> {
             no_menu,
             no_autostart,
             no_launch,
+            reopen_console,
         } => {
             if silent {
                 let install_dir = dir
@@ -454,11 +467,14 @@ fn main() -> Result<()> {
                     enable_autostart: !no_autostart,
                     purge_user_data: false,
                 };
-                setup_flow::run_silent_install(&exe_path, &paths, opts, !no_launch)
+                let launch =
+                    setup_flow::Launch::for_silent_install(&exe_path, no_launch, reopen_console);
+                setup_flow::run_silent_install(&exe_path, &paths, opts, launch)
             } else {
                 setup_flow::run_setup_gui(&exe_path, &paths, dir, false)
             }
         }
+        Commands::ApplyPortableUpdate { .. } => unreachable!("已在解析存储路径前处理"),
         Commands::Uninstall { silent, purge_data } => {
             if silent {
                 setup_flow::run_silent_uninstall(&exe_path, &paths, purge_data)

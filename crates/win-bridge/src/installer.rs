@@ -98,6 +98,12 @@ pub fn detect_existing_installation() -> Option<InstalledInfo> {
 /// 终止位于目标安装目录下的所有 `pylaios.exe` 进程（跳过当前安装/卸载进程本身）。
 #[cfg(windows)]
 pub fn terminate_pylaios_in_dir(target_dir: &Path) -> Result<usize, BridgeError> {
+    terminate_matching_instances(&target_dir.join("pylaios.exe"))
+}
+
+/// 仅匹配同一个可执行文件，不能波及相邻目录或另一份安装。
+#[cfg(windows)]
+pub(crate) fn terminate_matching_instances(target_exe: &Path) -> Result<usize, BridgeError> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -110,7 +116,11 @@ pub fn terminate_pylaios_in_dir(target_dir: &Path) -> Result<usize, BridgeError>
     };
     use windows::core::PWSTR;
 
-    let norm_dir = normalize_compare_path(target_dir);
+    let norm_exe = normalize_compare_path(target_exe);
+    let target_name = target_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(BridgeError::InvalidExePath)?;
     let self_pid = unsafe { GetCurrentProcessId() };
 
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|err| {
@@ -131,12 +141,10 @@ pub fn terminate_pylaios_in_dir(target_dir: &Path) -> Result<usize, BridgeError>
         let pid = entry.th32ProcessID;
         if pid != 0 && pid != self_pid {
             let exe_name = utf16_null_to_string(&entry.szExeFile);
-            if exe_name.eq_ignore_ascii_case("pylaios.exe")
+            if exe_name.eq_ignore_ascii_case(target_name)
                 && let Ok(handle) = unsafe {
                     OpenProcess(
-                        PROCESS_QUERY_LIMITED_INFORMATION
-                            | PROCESS_TERMINATE
-                            | PROCESS_SYNCHRONIZE,
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
                         false,
                         pid,
                     )
@@ -156,9 +164,7 @@ pub fn terminate_pylaios_in_dir(target_dir: &Path) -> Result<usize, BridgeError>
                 if query_ok {
                     let img_path = String::from_utf16_lossy(&buf[..len as usize]);
                     let img_norm = normalize_compare_path(Path::new(&img_path));
-                    if img_norm.starts_with(&norm_dir)
-                        && unsafe { TerminateProcess(handle, 0).is_ok() }
-                    {
+                    if img_norm == norm_exe && unsafe { TerminateProcess(handle, 0).is_ok() } {
                         let _ = unsafe { WaitForSingleObject(handle, 2500) };
                         killed += 1;
                     }

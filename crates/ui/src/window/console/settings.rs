@@ -594,7 +594,7 @@ impl Screen {
                 .child(if self.busy == "installUpdate" {
                     "正在下载安装…"
                 } else {
-                    "下载并安装"
+                    "安装并重新打开管理面板"
                 }),
             )
     }
@@ -736,7 +736,7 @@ impl Screen {
             ))
             .child(setting(
                 "自动安装",
-                "下载后校验 SHA-256，通过才会安装。",
+                "校验 SHA-256 后安装，更新完成后重新打开管理面板。",
                 self.switch("general", "auto_update", cx),
                 t,
                 false,

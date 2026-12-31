@@ -15,6 +15,41 @@ use std::time::Duration;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    None,
+    Daemon,
+    DaemonAndConsole,
+}
+
+impl Launch {
+    pub fn for_silent_install(source: &Path, no_launch: bool, reopen_console: bool) -> Self {
+        if no_launch {
+            Self::None
+        } else if reopen_console || pylaios_win_bridge::updater::is_staged_setup(source) {
+            Self::DaemonAndConsole
+        } else {
+            Self::Daemon
+        }
+    }
+
+    fn start(
+        self,
+        target: &Path,
+        mut spawn: impl FnMut(&Path, &[&str]) -> Result<()>,
+    ) -> Result<()> {
+        if self == Self::None {
+            return Ok(());
+        }
+        let daemon = spawn(target, &["daemon"]).context("启动 Pylaios 后台服务失败");
+        if self == Self::DaemonAndConsole {
+            // 管理面板可独立启动，不依赖托盘或命名管道就绪。
+            spawn(target, &["console"]).context("重新打开 Pylaios 管理面板失败")?;
+        }
+        daemon
+    }
+}
+
 /// 启动图形化安装/更新向导。
 pub fn run_setup_gui(
     source_exe: &Path,
@@ -77,11 +112,18 @@ pub fn run_silent_install(
     source_exe: &Path,
     paths: &StoragePaths,
     opts: SetupOptions,
-    launch_daemon: bool,
+    launch: Launch,
 ) -> Result<()> {
-    let target_exe = execute_install_steps(source_exe, paths, &opts, launch_daemon, false, |_| {})?;
+    let target_exe = execute_install_steps(source_exe, paths, &opts, launch, false, |_| {})?;
     println!("Pylaios v{APP_VERSION} 已安装到 {}", target_exe.display());
     Ok(())
+}
+
+/// 便携版不执行安装注册。只有成功替换原文件后，才从原目录恢复托盘和管理面板。
+pub fn apply_portable_update(source: &Path, target: &Path, parent: u32) -> Result<()> {
+    pylaios_win_bridge::updater::replace_portable_update(source, target, parent)
+        .with_context(|| format!("更新便携程序失败: {}", target.display()))?;
+    Launch::DaemonAndConsole.start(target, spawn_detached)
 }
 
 /// 静默卸载（用于 `--uninstall --silent` 或 Windows「已安装的应用」静默卸载）。
@@ -119,12 +161,13 @@ impl SetupActions for DaemonSetupActions {
         let updating = self.updating;
         std::thread::spawn(move || {
             let mut last_step = 0usize;
-            let result = execute_install_steps(&source_exe, &paths, &opts, true, updating, |ev| {
-                if let SetupProgressEvent::StepStarted { index } = ev {
-                    last_step = index;
-                }
-                let _ = tx.send(ev);
-            });
+            let result =
+                execute_install_steps(&source_exe, &paths, &opts, Launch::Daemon, updating, |ev| {
+                    if let SetupProgressEvent::StepStarted { index } = ev {
+                        last_step = index;
+                    }
+                    let _ = tx.send(ev);
+                });
             match result {
                 Ok(target_exe) => {
                     let _ = tx.send(SetupProgressEvent::Finished {
@@ -194,7 +237,7 @@ fn execute_install_steps(
     source_exe: &Path,
     paths: &StoragePaths,
     opts: &SetupOptions,
-    launch_daemon: bool,
+    launch: Launch,
     remove_unselected: bool,
     mut on_event: impl FnMut(SetupProgressEvent),
 ) -> Result<PathBuf> {
@@ -258,9 +301,7 @@ fn execute_install_steps(
 
     // Step 4: 拉起后台守护进程（并自动预热选择器）
     on_event(SetupProgressEvent::StepStarted { index: 4 });
-    if launch_daemon {
-        spawn_detached(&target_exe, &["daemon"]).context("启动 Pylaios 后台服务失败")?;
-    }
+    launch.start(&target_exe, spawn_detached)?;
     on_event(SetupProgressEvent::StepDone { index: 4 });
 
     Ok(target_exe)
@@ -338,4 +379,82 @@ fn spawn_detached(exe_path: &Path, args: &[&str]) -> Result<()> {
     cmd.spawn()
         .with_context(|| format!("无法启动进程: {}", exe_path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn silent_install_preserves_deployment_and_recognizes_update_handoff() {
+        let name = format!(
+            "pylaios-v{APP_VERSION}-{}-setup.exe",
+            pylaios_win_bridge::current_arch_tag()
+        );
+        let legacy = std::env::temp_dir().join("PylaiosUpdate").join(&name);
+        let manual = Path::new("Downloads").join(&name);
+        for (source, flags, expected) in [
+            (&manual, vec![], Launch::Daemon),
+            (&manual, vec!["--no-launch"], Launch::None),
+            (&manual, vec!["--reopen-console"], Launch::DaemonAndConsole),
+            (&legacy, vec![], Launch::DaemonAndConsole),
+            (
+                &legacy,
+                vec!["--no-launch", "--reopen-console"],
+                Launch::None,
+            ),
+        ] {
+            let args = ["pylaios", "setup", "--silent"].into_iter().chain(flags);
+            let cli = crate::Cli::try_parse_from(args).unwrap();
+            let Some(crate::Commands::Setup {
+                no_launch,
+                reopen_console,
+                ..
+            }) = cli.command
+            else {
+                panic!("expected setup command")
+            };
+            assert_eq!(
+                Launch::for_silent_install(source, no_launch, reopen_console),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn update_restarts_both_roles_once_from_the_final_executable() {
+        let target = Path::new(r"D:\我的工具 & Apps\Pylaios.exe");
+        for (launch, expected) in [
+            (Launch::None, vec![]),
+            (Launch::Daemon, vec!["daemon"]),
+            (Launch::DaemonAndConsole, vec!["daemon", "console"]),
+        ] {
+            let mut calls = vec![];
+            launch
+                .start(target, |exe, args| {
+                    assert_eq!(exe, target);
+                    assert_eq!(args.len(), 1);
+                    calls.push(args[0].to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn daemon_failure_does_not_suppress_the_panel_or_hide_the_error() {
+        let mut console = 0;
+        let result = Launch::DaemonAndConsole.start(Path::new("pylaios.exe"), |_, args| {
+            if args == ["daemon"] {
+                anyhow::bail!("daemon failed");
+            }
+            assert_eq!(args, ["console"]);
+            console += 1;
+            Ok(())
+        });
+        assert_eq!(console, 1);
+        assert!(result.unwrap_err().to_string().contains("后台服务"));
+    }
 }

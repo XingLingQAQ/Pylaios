@@ -125,49 +125,53 @@ fn spawn_daemon_update_checker(exe_path: PathBuf, paths: StoragePaths, stop_flag
                     Ok(info) if info.has_update => {
                         if last_prompted_tag.as_deref() != Some(info.tag_name.as_str()) {
                             last_prompted_tag = Some(info.tag_name.clone());
-                            if cfg.general.auto_update {
-                                if let Err(err) = pylaios_win_bridge::download_and_apply_update(
+                            let confirmed = cfg.general.auto_update
+                                || {
+                                    let title = to_wide("Pylaios 发现新版本");
+                                    let body = to_wide(&format!(
+                                        "检测到 Pylaios 新版本 v{}（当前版本 v{}）。\n\n是否立即下载并更新？完成后会重新打开管理面板。",
+                                        info.latest_version, info.current_version
+                                    ));
+                                    let choice = unsafe {
+                                        MessageBoxW(
+                                            None,
+                                            PCWSTR(body.as_ptr()),
+                                            PCWSTR(title.as_ptr()),
+                                            MB_YESNO
+                                                | MB_ICONINFORMATION
+                                                | MB_SETFOREGROUND
+                                                | MB_TOPMOST,
+                                        )
+                                    };
+                                    choice == IDYES
+                                };
+                            if confirmed {
+                                match pylaios_win_bridge::download_and_apply_update(
                                     &info,
                                     &exe_path,
                                     paths.portable,
                                 ) {
-                                    eprintln!("[Pylaios] 后台自动更新失败: {err}");
-                                }
-                            } else {
-                                let title = to_wide("Pylaios 发现新版本");
-                                let body = to_wide(&format!(
-                                    "检测到 Pylaios 新版本 v{}（当前版本 v{}）。\n\n是否立即下载并更新？",
-                                    info.latest_version, info.current_version
-                                ));
-                                let choice = unsafe {
-                                    MessageBoxW(
-                                        None,
-                                        PCWSTR(body.as_ptr()),
-                                        PCWSTR(title.as_ptr()),
-                                        MB_YESNO
-                                            | MB_ICONINFORMATION
-                                            | MB_SETFOREGROUND
-                                            | MB_TOPMOST,
-                                    )
-                                };
-                                if choice == IDYES
-                                    && let Err(err) = pylaios_win_bridge::download_and_apply_update(
-                                        &info,
-                                        &exe_path,
-                                        paths.portable,
-                                    )
-                                {
-                                    let err_title = to_wide("Pylaios 更新失败");
-                                    let err_body = to_wide(&format!(
-                                        "自动更新失败：{err}\n\n请稍后在“设置 → 软件更新”中重试。"
-                                    ));
-                                    unsafe {
-                                        let _ = MessageBoxW(
-                                            None,
-                                            PCWSTR(err_body.as_ptr()),
-                                            PCWSTR(err_title.as_ptr()),
-                                            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
-                                        );
+                                    Ok(result) if result.should_exit_app => {
+                                        stop_flag.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) if cfg.general.auto_update => {
+                                        eprintln!("[Pylaios] 后台自动更新失败: {err}");
+                                    }
+                                    Err(err) => {
+                                        let err_title = to_wide("Pylaios 更新失败");
+                                        let err_body = to_wide(&format!(
+                                            "自动更新失败：{err}\n\n请稍后在“设置 → 软件更新”中重试。"
+                                        ));
+                                        unsafe {
+                                            let _ = MessageBoxW(
+                                                None,
+                                                PCWSTR(err_body.as_ptr()),
+                                                PCWSTR(err_title.as_ptr()),
+                                                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+                                            );
+                                        }
                                     }
                                 }
                             }

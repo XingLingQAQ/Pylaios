@@ -419,7 +419,7 @@ pub fn download_and_apply_update(
         })?;
 
     // 2. 下载目标资产并同步计算 SHA-256
-    let stage_dir = std::env::temp_dir().join("PylaiosUpdate");
+    let stage_dir = update_dir();
     std::fs::create_dir_all(&stage_dir).map_err(|err| BridgeError::Win32 {
         op: "create_update_dir",
         detail: err.to_string(),
@@ -439,20 +439,15 @@ pub fn download_and_apply_update(
         });
     }
 
-    // 3. 根据运行模式应用更新
-    if !is_portable && crate::installer::is_setup_binary_name(&download_path) {
-        spawn_silent_setup(&download_path)?;
-        Ok(UpdateApplyResult {
-            message: format!("校验通过，正在升级至 v{} 并重启服务…", info.latest_version),
-            should_exit_app: true,
-        })
-    } else {
-        schedule_portable_replace(&download_path, current_exe)?;
-        Ok(UpdateApplyResult {
-            message: format!("校验通过，正在更新至 v{} 并自动重启…", info.latest_version),
-            should_exit_app: true,
-        })
-    }
+    // 由已校验的新程序接管，待旧进程退出、文件替换成功后再启动管理面板。
+    spawn_update(&download_path, current_exe, is_portable)?;
+    Ok(UpdateApplyResult {
+        message: format!(
+            "校验通过，正在更新至 v{}，完成后将重新打开管理面板。",
+            info.latest_version
+        ),
+        should_exit_app: true,
+    })
 }
 
 #[cfg(not(windows))]
@@ -464,52 +459,107 @@ pub fn download_and_apply_update(
     Err(BridgeError::UnsupportedPlatform)
 }
 
-#[cfg(windows)]
-fn spawn_silent_setup(setup_exe: &Path) -> Result<(), BridgeError> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+fn update_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("PylaiosUpdate")
+}
 
-    Command::new(setup_exe)
-        .arg("--silent")
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| BridgeError::Win32 {
-            op: "spawn_silent_setup",
-            detail: err.to_string(),
-        })?;
-    Ok(())
+/// 兼容旧版更新器：v0.2.0 仅向暂存的安装器传递 --silent。
+pub fn is_staged_setup(exe: &Path) -> bool {
+    exe == staged_binary(true)
+}
+
+fn staged_binary(setup: bool) -> std::path::PathBuf {
+    let suffix = if setup { "-setup" } else { "" };
+    update_dir().join(format!(
+        "pylaios-v{}-{}{suffix}.exe",
+        env!("CARGO_PKG_VERSION"),
+        current_arch_tag()
+    ))
+}
+
+/// 更新助手等待旧进程释放文件锁和管理面板的单实例锁后，才原子替换原程序。
+pub fn replace_portable_update(
+    source: &Path,
+    target: &Path,
+    parent: u32,
+) -> Result<(), BridgeError> {
+    if !(source == staged_binary(false) || is_staged_setup(source))
+        || !target.is_absolute()
+        || !target
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        || !target.is_file()
+        || !target
+            .parent()
+            .is_some_and(|dir| dir.join(".portable").exists())
+        || target == source
+    {
+        return Err(BridgeError::InvalidExePath);
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        // 旧进程可能已自行退出；最终以原子替换的结果为准。
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent) } {
+            let result = unsafe { WaitForSingleObject(handle, 15_000) };
+            let _ = unsafe { CloseHandle(handle) };
+            if result != WAIT_OBJECT_0 {
+                return Err(BridgeError::Win32 {
+                    op: "wait_for_update_exit",
+                    detail: "旧版 Pylaios 未能及时退出，已取消替换".into(),
+                });
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = parent;
+    crate::installer::copy_exe_atomically(source, target)
+}
+
+fn update_command(download: &Path, current_exe: &Path, portable: bool) -> std::process::Command {
+    let mut command = std::process::Command::new(download);
+    if portable {
+        command
+            .arg("apply-portable-update")
+            .arg(current_exe)
+            .arg(std::process::id().to_string());
+    } else {
+        // 显式指定 setup，兼容发布页仅提供单文件程序时的回退。
+        command.args(["setup", "--silent", "--reopen-console"]);
+    }
+    command
 }
 
 #[cfg(windows)]
-fn schedule_portable_replace(new_exe: &Path, target_exe: &Path) -> Result<(), BridgeError> {
+fn spawn_update(download: &Path, current_exe: &Path, portable: bool) -> Result<(), BridgeError> {
     use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
-    let src = new_exe.to_str().ok_or(BridgeError::InvalidExePath)?;
-    let dst = target_exe.to_str().ok_or(BridgeError::InvalidExePath)?;
-    if src.contains('"') || dst.contains('"') || src.contains('&') || dst.contains('&') {
+    if portable && std::env::current_exe().as_deref().ok() != Some(current_exe) {
         return Err(BridgeError::InvalidExePath);
     }
-
-    let script = format!(
-        "ping 127.0.0.1 -n 3 >NUL & move /Y \"{src}\" \"{dst}\" >NUL & start \"\" \"{dst}\" daemon"
-    );
-    Command::new("cmd.exe")
-        .args(["/C", &script])
+    update_command(download, current_exe, portable)
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| BridgeError::Win32 {
-            op: "schedule_portable_replace",
+            op: "spawn_update",
             detail: err.to_string(),
         })?;
+    if portable {
+        // 只允许原进程收尾自己的同路径实例（包括预热宿主），不根据外部参数终止进程。
+        // 当前进程由管理面板或托盘的正常退出路径收尾，更新助手负责等待文件锁释放。
+        if let Err(err) = crate::installer::terminate_matching_instances(current_exe) {
+            eprintln!("[Pylaios] 无法关闭旧版便携程序：{err}");
+        }
+    }
     Ok(())
 }
 
@@ -935,6 +985,37 @@ fn winhttp_fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_commands_distinguish_silent_install_from_native_portable_handoff() {
+        let target = Path::new(r"D:\应用 & Tools\100%\我的便携程序.exe");
+        for source in [staged_binary(false), staged_binary(true)] {
+            let setup = update_command(&source, target, false);
+            assert_eq!(setup.get_program(), source);
+            assert_eq!(
+                setup.get_args().collect::<Vec<_>>(),
+                ["setup", "--silent", "--reopen-console"]
+            );
+            let portable = update_command(&source, target, true);
+            assert_eq!(portable.get_program(), source);
+            let mut args = portable.get_args();
+            assert_eq!(args.next().unwrap(), "apply-portable-update");
+            assert_eq!(args.next().unwrap(), target);
+            assert_eq!(
+                args.next().unwrap().to_str().unwrap(),
+                std::process::id().to_string()
+            );
+            assert_eq!(args.next(), None);
+        }
+    }
+
+    #[test]
+    fn portable_handoff_rejects_unstaged_sources_and_missing_targets() {
+        let invalid = Path::new("not-an-update.exe");
+        assert!(!is_staged_setup(invalid));
+        assert!(replace_portable_update(invalid, &staged_binary(false), 0).is_err());
+        assert!(replace_portable_update(&staged_binary(false), invalid, 0).is_err());
+    }
 
     #[test]
     fn parses_and_compares_semver() {
