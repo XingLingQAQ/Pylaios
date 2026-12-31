@@ -88,26 +88,27 @@ pub fn build_launch_plans(
         raw_templates
     };
 
-    let build_one = |arg_targets: &[PathBuf], context_targets: &[PathBuf]| -> Result<LaunchPlan, ExecError> {
-        let primary_ctx = context_targets.first().map(PathBuf::as_path);
-        let args = render_args(&raw_templates, arg_targets)?;
-        let cwd = match profile.and_then(|p| p.cwd.as_deref()) {
-            Some(tpl) => Some(expand_env_vars(&PathBuf::from(render_single_token(
-                tpl,
-                primary_ctx,
-                context_targets,
-            )?))),
-            None => app.working_dir.as_deref().map(expand_env_vars),
-        };
+    let build_one =
+        |arg_targets: &[PathBuf], context_targets: &[PathBuf]| -> Result<LaunchPlan, ExecError> {
+            let primary_ctx = context_targets.first().map(PathBuf::as_path);
+            let args = render_args(&raw_templates, arg_targets)?;
+            let cwd = match profile.and_then(|p| p.cwd.as_deref()) {
+                Some(tpl) => Some(expand_env_vars(&PathBuf::from(render_single_token(
+                    tpl,
+                    primary_ctx,
+                    context_targets,
+                )?))),
+                None => app.working_dir.as_deref().map(expand_env_vars),
+            };
 
-        Ok(LaunchPlan {
-            program: app.exec_path.clone(),
-            args,
-            cwd,
-            env: env.clone(),
-            elevate,
-        })
-    };
+            Ok(LaunchPlan {
+                program: app.exec_path.clone(),
+                args,
+                cwd,
+                env: env.clone(),
+                elevate,
+            })
+        };
 
     match strategy {
         MultiFileStrategy::Separate if targets.len() > 1 => targets
@@ -121,12 +122,17 @@ pub fn build_launch_plans(
             let primary_ctx = targets.first().map(PathBuf::as_path);
             let resolved_cwd = match profile.and_then(|p| p.cwd.as_deref()) {
                 Some(tpl) => Some(expand_env_vars(&PathBuf::from(render_single_token(
-                    tpl, primary_ctx, targets,
+                    tpl,
+                    primary_ctx,
+                    targets,
                 )?))),
                 None => app.working_dir.as_deref().map(expand_env_vars),
             };
             let playlist_path = write_temp_m3u8(targets, resolved_cwd.as_deref())?;
-            Ok(vec![build_one(std::slice::from_ref(&playlist_path), targets)?])
+            Ok(vec![build_one(
+                std::slice::from_ref(&playlist_path),
+                targets,
+            )?])
         }
         _ => Ok(vec![build_one(targets, targets)?]),
     }
@@ -136,7 +142,7 @@ pub fn build_launch_plans(
 /// Windows 开始菜单快捷方式的工作目录常保存为 `%HOMEDRIVE%%HOMEPATH%` 这类未展开形式，
 /// 在构造启动计划时展开后再交给 `execute_plans` 校验，避免合法快捷方式因 cwd 不存在而无法启动。
 #[cfg(windows)]
-fn expand_env_vars(path: &Path) -> PathBuf {
+pub fn expand_env_vars(path: &Path) -> PathBuf {
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows::core::HSTRING;
 
@@ -164,7 +170,7 @@ fn expand_env_vars(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn expand_env_vars(path: &Path) -> PathBuf {
+pub fn expand_env_vars(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
@@ -194,9 +200,9 @@ fn write_temp_m3u8(targets: &[PathBuf], base_cwd: Option<&Path>) -> Result<PathB
         } else {
             resolve_base.join(target)
         };
-        let s = abs.to_str().ok_or_else(|| TemplateError::NonUtf8Path {
-            path: abs.clone(),
-        })?;
+        let s = abs
+            .to_str()
+            .ok_or_else(|| TemplateError::NonUtf8Path { path: abs.clone() })?;
         let clean = normalize_m3u8_entry(s);
         if clean.contains('\n') || clean.contains('\r') {
             return Err(ExecError::InvalidPlaylistEntry {
@@ -400,10 +406,12 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, ExecError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf).map_err(|source| ExecError::ReadFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|source| ExecError::ReadFile {
+                path: path.to_path_buf(),
+                source,
+            })?;
         if n == 0 {
             break;
         }
@@ -454,7 +462,11 @@ mod tests {
         app.working_dir = Some(PathBuf::from(r"%HOMEDRIVE%%HOMEPATH%"));
         let plans = build_launch_plans(&app, None, &[], false).unwrap();
         let cwd = plans[0].cwd.clone().expect("cwd should be present");
-        assert!(!cwd.to_string_lossy().contains('%'), "cwd={}", cwd.display());
+        assert!(
+            !cwd.to_string_lossy().contains('%'),
+            "cwd={}",
+            cwd.display()
+        );
         assert!(cwd.is_dir(), "cwd={}", cwd.display());
     }
 

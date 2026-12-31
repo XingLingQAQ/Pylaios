@@ -26,6 +26,7 @@ pylaios [OPTIONS] [COMMAND]
 | `trust` / `untrust` / `trusted` | 管理项目级 `.openwith.toml` 的信任记录 |
 | `repair` | 系统集成急救（当前提供 `--restore-com`） |
 | `register-menu` / `unregister-menu` | 注册或移除当前用户传统右键菜单 |
+| `licenses` | 查看 Pylaios、内置字体和图标的许可声明 |
 | `sha256` | 计算文件 SHA-256 摘要 |
 
 ## 2. 常用命令

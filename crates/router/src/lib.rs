@@ -7,7 +7,7 @@ pub use candidates::expand_candidates;
 pub use diagnostics::{
     DiagnosticSeverity, RuleDiagnostic, diagnose_file_rules, diagnose_url_rules,
 };
-pub use web::{evaluate_url_rules, is_web_url};
+pub use web::{evaluate_url_rules, is_web_url, trace_url_rules, web_host};
 pub mod dir_config;
 pub mod eval;
 
@@ -21,4 +21,5 @@ pub use dir_config::{
 };
 pub use eval::{
     RouteDecision, RouterError, evaluate_rules, format_decision_summary, parse_size_threshold,
+    trace_file_rules,
 };

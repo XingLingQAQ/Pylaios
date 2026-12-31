@@ -6,6 +6,7 @@
 
 - **操作系统**：Windows 10 2004（19041）+ / Windows 11 x64（`win-bridge`、`shell-ext` 与大部分行为依赖 Win32 API）
 - **Rust**：稳定版工具链（Workspace 使用 Edition 2024）
+- **桌面界面**：GPUI 及其组件由 Cargo 管理，原生窗口使用 Direct3D 11。
 - **C/C++ 构建工具**：MSVC Build Tools（`rusqlite` 使用 bundled SQLite 需要可用的链接器）
 - **可选工具**：Windows SDK（仅 `scripts/register-shell-ext.ps1` 打包/签名 Sparse MSIX 时需要 `MakeAppx.exe` 与 `SignTool.exe`）
 
@@ -56,11 +57,11 @@ cargo test -p pylaios-router
 | `crates/executor` | 启动计划、占位符渲染、多文件策略、普通/提权启动 | 提权走 `ShellExecuteW`，不得静默忽略环境变量限制 |
 | `crates/ipc` | Named Pipe 协议与帧编解码 | 协议字段变更保持向后兼容（`#[serde(default)]`） |
 | `crates/win-bridge` | HKCU 注册表集成、COM 打开方式、资源管理器选区、单实例 | 所有注册表写入必须可回滚，禁止写 `HKLM` |
-| `crates/ui` | Picker 浮层与管理后台 | 业务逻辑尽量下沉到 crate/daemon，UI 只负责展示与转发动作 |
+| `crates/ui` | 窗口宿主、内嵌界面资源与安装进度桥接 | 业务逻辑尽量下沉到 crate/daemon，UI 只负责展示与转发动作 |
 | `bins/daemon` | CLI 入口、守护进程、路由调度、管理后台/Picker 宿主动作实现 | `pylaios.exe` 单一入口的装配层 |
 | `extensions/shell-ext` | Windows 11 `IExplorerCommand` 右键扩展 | 通过 Named Pipe 转发，失败时回退启动 `pylaios.exe route` |
 
-依赖方向：`daemon` → 各 crate；`ui` → `core` / `discovery` / `router`；其余 crate 仅依赖 `core`。不要在底层 crate 中反向引用 UI 或 daemon。
+依赖方向：`daemon` → 各 crate；`ui` → `core` / `discovery`；其他依赖以各 crate 的 `Cargo.toml` 为准。不要在底层 crate 中反向引用 UI 或 daemon。
 
 ## 4. 代码规范
 
@@ -80,7 +81,7 @@ cargo test -p pylaios-router
   - 体积阈值解析统一使用 `pylaios_core::parse_size_threshold`；
   - 配置修改统一走 `pylaios_core::config` 的加锁原语与 `toml_edit` 辅助函数；
   - 扫描器/注册表错误处理遵循“根失败报错、子项失败降级并标记 incomplete”的策略。
-- **UI 不做业务**：Picker/Console 通过 `PickerActions` / `ConsoleActions` trait 调用具体操作，界面层不直接写注册表或数据库。
+- **UI 不做业务**：管理后台与选择器通过 `Desktop` 接口调用 Rust 后端，界面层不直接写注册表或数据库。
 - **配置写回保留注释**：对 `config.toml` 的修改优先使用 `toml_edit` 原位编辑；新增字段时保持与默认值兼容（`#[serde(default)]`）。
 
 ### 4.3 注释规范

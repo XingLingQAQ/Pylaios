@@ -1,5 +1,5 @@
 use crate::menu;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use pylaios_core::{
     GeneralSettingsPatch, StoragePaths, ThemeMode, load_or_create_config,
     patch_general_settings_ext,
@@ -39,25 +39,37 @@ pub fn run_setup_gui(
         .map(|m| m.len().div_ceil(1024 * 1024).max(1))
         .unwrap_or(14);
 
-    let theme = load_or_create_config(&paths.config_file)
-        .map(|cfg| cfg.general.theme)
-        .unwrap_or(ThemeMode::System);
+    let (theme, motion) = load_or_create_config(&paths.config_file)
+        .map(|cfg| (cfg.general.theme, cfg.general.motion))
+        .unwrap_or((ThemeMode::System, pylaios_core::MotionMode::default()));
 
+    let (open_with, context_menu, autostart) = existing.as_ref().map_or((true, true, true), |e| {
+        (
+            pylaios_win_bridge::is_com_openwith_enabled().unwrap_or(false),
+            menu::is_classic_menu_installed(&e.exe_path),
+            pylaios_win_bridge::is_autostart_enabled(&e.exe_path),
+        )
+    });
     let init = SetupInit {
         mode,
         version: APP_VERSION.to_string(),
         existing_version: existing.and_then(|e| e.version),
         install_dir,
         estimated_mb,
+        open_with,
+        context_menu,
+        autostart,
         theme,
+        motion,
     };
 
     let actions = DaemonSetupActions {
         source_exe: source_exe.to_path_buf(),
         paths: paths.clone(),
+        updating: mode == SetupMode::Update,
     };
 
-    run_setup_window(init, actions).map_err(|err| anyhow!(err))
+    run_setup_window(init, actions)
 }
 
 /// 静默安装/更新（用于 `/S`、`--silent` 或包管理器集成）。
@@ -67,7 +79,7 @@ pub fn run_silent_install(
     opts: SetupOptions,
     launch_daemon: bool,
 ) -> Result<()> {
-    let target_exe = execute_install_steps(source_exe, paths, &opts, launch_daemon, |_| {})?;
+    let target_exe = execute_install_steps(source_exe, paths, &opts, launch_daemon, false, |_| {})?;
     println!("Pylaios v{APP_VERSION} 已安装到 {}", target_exe.display());
     Ok(())
 }
@@ -96,6 +108,7 @@ pub fn run_silent_uninstall(
 struct DaemonSetupActions {
     source_exe: PathBuf,
     paths: StoragePaths,
+    updating: bool,
 }
 
 impl SetupActions for DaemonSetupActions {
@@ -103,9 +116,10 @@ impl SetupActions for DaemonSetupActions {
         let (tx, rx) = mpsc::channel();
         let source_exe = self.source_exe.clone();
         let paths = self.paths.clone();
+        let updating = self.updating;
         std::thread::spawn(move || {
             let mut last_step = 0usize;
-            let result = execute_install_steps(&source_exe, &paths, &opts, true, |ev| {
+            let result = execute_install_steps(&source_exe, &paths, &opts, true, updating, |ev| {
                 if let SetupProgressEvent::StepStarted { index } = ev {
                     last_step = index;
                 }
@@ -149,8 +163,7 @@ impl SetupActions for DaemonSetupActions {
                     let summary = if opts.purge_user_data {
                         "系统集成、程序目录及个人配置均已清理完成。".to_string()
                     } else {
-                        "程序与系统集成已清理，个人配置与路由规则已为你保留。"
-                            .to_string()
+                        "程序与系统集成已清理，个人配置与路由规则已为你保留。".to_string()
                     };
                     let _ = tx.send(SetupProgressEvent::Finished {
                         installed_exe: None,
@@ -182,6 +195,7 @@ fn execute_install_steps(
     paths: &StoragePaths,
     opts: &SetupOptions,
     launch_daemon: bool,
+    remove_unselected: bool,
     mut on_event: impl FnMut(SetupProgressEvent),
 ) -> Result<PathBuf> {
     // Step 0: 优雅停止旧版后台守护进程与选择器宿主
@@ -214,9 +228,13 @@ fn execute_install_steps(
     if opts.enable_openwith {
         pylaios_win_bridge::enable_com_openwith_takeover(&target_exe)
             .context("配置系统“打开方式”接管失败")?;
+    } else if remove_unselected {
+        pylaios_win_bridge::disable_com_openwith_takeover().context("还原系统“打开方式”失败")?;
     }
     if opts.enable_context_menu {
         menu::register_classic_menu(&target_exe).context("注册资源管理器右键菜单失败")?;
+    } else if remove_unselected {
+        menu::unregister_classic_menu().context("移除资源管理器右键菜单失败")?;
     }
     pylaios_win_bridge::set_autostart_enabled(&target_exe, opts.enable_autostart)
         .context("配置开机自启失败")?;

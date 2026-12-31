@@ -36,12 +36,12 @@ pub fn compute_dir_hash(target: &Path) -> String {
 }
 
 pub fn record_open_history(
-    db_path: &Path,
+    store: &mut StateStore,
     files: &[PathBuf],
     app_or_profile_id: &str,
     history_days: u32,
 ) -> Result<()> {
-    let mut store = StateStore::open(db_path)?;
+    let mut directories = std::collections::HashMap::new();
     let entries: Vec<(String, String)> = files
         .iter()
         .map(|target| {
@@ -57,7 +57,10 @@ pub fn record_open_history(
                     .map(str::to_ascii_lowercase)
                     .unwrap_or_default()
             };
-            (e, compute_dir_hash(target))
+            let dir = directories
+                .entry(target.parent())
+                .or_insert_with(|| compute_dir_hash(target));
+            (e, dir.clone())
         })
         .collect();
     let now = now_unix_secs();
@@ -66,6 +69,22 @@ pub fn record_open_history(
         store.prune_history(history_days, now)?;
     }
     Ok(())
+}
+
+/// Exact IDs are the common path in saved rules and picker selections.
+/// Resolve aliases against the full set only when the indexed lookup misses.
+pub fn launch_candidates(
+    store: &StateStore,
+    cfg: &PylaiosConfig,
+    spec: &str,
+    include_hidden: bool,
+) -> Result<Vec<AppEntry>> {
+    let spec = spec.trim();
+    let key = spec
+        .strip_prefix("profile:")
+        .and_then(|k| cfg.profiles.get(k))
+        .map_or(spec, |p| p.app_id.as_str());
+    Ok(store.launch_candidates(key, include_hidden)?)
 }
 
 /// 将规则目标（`profile:<key>`、`app:<id>` 或无歧义应用 ID/别名/名称）解析为应用条目与可选启动预设。
@@ -104,10 +123,7 @@ fn find_app_unambiguous<'a>(apps: &'a [AppEntry], key: &str) -> Result<&'a AppEn
     }
 
     // 2. 再收集全部别名/名称匹配项；存在多个候选时明确报歧义错误，绝不静默取第一个
-    let matches: Vec<&AppEntry> = apps
-        .iter()
-        .filter(|a| a.matches_name(key))
-        .collect();
+    let matches: Vec<&AppEntry> = apps.iter().filter(|a| a.matches_name(key)).collect();
 
     match matches.as_slice() {
         [] => bail!("未在应用库中找到规则目标 `{key}`"),
@@ -124,6 +140,7 @@ fn find_app_unambiguous<'a>(apps: &'a [AppEntry], key: &str) -> Result<&'a AppEn
 }
 
 /// 根据候选过滤与置顶列表裁剪和排序 Picker 展示的应用列表。
+#[cfg(test)]
 pub fn apply_picker_candidate_rules(
     cfg: &PylaiosConfig,
     apps: Vec<AppEntry>,
@@ -194,8 +211,10 @@ pub fn evaluate_and_dispatch(
         Ok(Some(discovered)) => {
             let store = StateStore::open(&paths.state_db)?;
             if store.is_dir_config_trusted(&discovered.dir_path, &discovered.sha256_hex)? {
-                let parsed = parse_trusted_dir_config(&discovered.raw_bytes)
-                    .with_context(|| format!("解析受信任目录配置 {} 失败", discovered.file_path.display()))?;
+                let parsed =
+                    parse_trusted_dir_config(&discovered.raw_bytes).with_context(|| {
+                        format!("解析受信任目录配置 {} 失败", discovered.file_path.display())
+                    })?;
                 if !parsed.rules.is_empty() {
                     let mut merged = cfg.clone();
                     let mut combined = parsed.rules;
@@ -237,7 +256,7 @@ pub fn evaluate_and_dispatch(
 /// 路由未命中任何规则时，优先用系统已记住的默认程序/默认浏览器直接打开；
 /// 没有可用默认程序（例如未关联文件接管尚未选择过应用）或默认程序是 Pylaios 自身时返回 `None`，
 /// 由调用方继续回退到 Pylaios 选择器。
-fn try_open_with_system_default(
+pub(crate) fn try_open_with_system_default(
     files: &[PathBuf],
     is_url: bool,
     elevate: bool,
@@ -277,14 +296,19 @@ fn try_open_with_system_default(
         // 默认程序命令存在但实际唤起失败（例如关联损坏/应用被卸载）时，回退选择器让用户手动选择。
         return Ok(None);
     }
-    Ok(Some(RouteDispatchOutcome::SilentOpened(if opened == files.len() {
-        format!("未命中路由规则，已使用系统默认程序打开 {} 个目标。", files.len())
-    } else {
-        format!(
-            "未命中路由规则，已使用系统默认程序打开 {opened}/{} 个目标；其余目标打开失败，请手动重试。",
-            files.len()
-        )
-    })))
+    Ok(Some(RouteDispatchOutcome::SilentOpened(
+        if opened == files.len() {
+            format!(
+                "未命中路由规则，已使用系统默认程序打开 {} 个目标。",
+                files.len()
+            )
+        } else {
+            format!(
+                "未命中路由规则，已使用系统默认程序打开 {opened}/{} 个目标；其余目标打开失败，请手动重试。",
+                files.len()
+            )
+        },
+    )))
 }
 
 fn dispatch(
@@ -299,13 +323,13 @@ fn dispatch(
     let picker = |opts| Ok(RouteDispatchOutcome::NeedPicker(opts, files.to_vec()));
     match decision {
         RouteDecision::SilentOpen { rule_name, target } => {
-            let store = StateStore::open(&paths.state_db)?;
-            let apps = store.list_apps(true)?;
+            let mut store = StateStore::open(&paths.state_db)?;
+            let apps = launch_candidates(&store, cfg, &target, true)?;
             let (app, profile, history_id) = resolve_target(cfg, &apps, &target)?;
             let plans = build_launch_plans(app, profile, files, elevate)?;
             execute_plans(&plans)?;
             if !cfg.general.incognito {
-                record_open_history(&paths.state_db, files, &history_id, cfg.general.history_days)?;
+                record_open_history(&mut store, files, &history_id, cfg.general.history_days)?;
             }
             Ok(RouteDispatchOutcome::SilentOpened(format!(
                 "命中规则「{rule_name}」，已通过「{}」静默打开 {} 个目标。",
@@ -491,6 +515,34 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn indexed_launch_keeps_legacy_ids_hidden_policy_and_alias_ambiguity() {
+        let mut store = StateStore::open(Path::new(":memory:")).unwrap();
+        let mut cfg = PylaiosConfig::default();
+        let profile = serde_json::from_value(serde_json::json!({
+            "app_id": "app:app:b", "label": "Work"
+        }))
+        .unwrap();
+        cfg.profiles.insert("dev".into(), profile);
+        let apps = [
+            dummy_app("app:a", "A", &["shared"]),
+            dummy_app("app:b", "B", &["shared"]),
+        ];
+        store.upsert_apps(&apps).unwrap();
+        for key in ["app:b", "app:app:b", "profile:dev"] {
+            let found = launch_candidates(&store, &cfg, key, false).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(resolve_target(&cfg, &found, key).unwrap().0.id, "app:b");
+        }
+        let found = launch_candidates(&store, &cfg, "shared", false).unwrap();
+        assert!(resolve_target(&cfg, &found, "shared").is_err());
+        store.set_app_hidden("app:b", true).unwrap();
+        let visible = launch_candidates(&store, &cfg, "profile:dev", false).unwrap();
+        assert!(resolve_target(&cfg, &visible, "profile:dev").is_err());
+        let full = launch_candidates(&store, &cfg, "profile:dev", true).unwrap();
+        assert!(resolve_target(&cfg, &full, "profile:dev").unwrap().0.hidden);
     }
 
     #[test]

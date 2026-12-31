@@ -16,6 +16,7 @@ custom_categories = ["工作", "影音/直播"]
 theme = "system"                  # light | dark | system
 active_profile = "dev"            # 当前场景名，对应 [rules] 的 when_profile
 memory_mode = "fast"              # fast | low_mem
+motion = "on"                     # on | off | system
 picker_layout = "list"            # grid | list | pie
 window_position = "screen_center" # screen_center | cursor_near
 hotkey = "Alt+Shift+O"            # 至少一个修饰键 + 唯一末尾主键
@@ -119,13 +120,14 @@ candidates = ["category:浏览器"]
 | `theme` | `light` / `dark` / `system` | `light` | 兼容旧值 `swiss_white`、`liquid_glass`（均映射为 `light`） |
 | `active_profile` | string | `dev` | 当前活跃场景；规则的 `when_profile` 为空的表示不限制场景 |
 | `memory_mode` | `fast` / `low_mem` | `fast` | `low_mem` 时守护进程跳过预热选择器宿主，改为按需启动 |
+| `motion` | `on` / `off` / `system` | `on` | 后台、选择器和安装向导的动画。未设置时开启；已有值继续生效，可在「设置 → 外观 → 界面动画」更改 |
 | `picker_layout` | `grid` / `list` / `pie` | `list` | 选择器默认布局 |
 | `window_position` | `screen_center` / `cursor_near` | `screen_center` | 选择器出现在光标所在显示器的居中或光标附近位置 |
 | `hotkey` | 组合键字符串 | `Alt+Shift+O` | 全局热键；格式为修饰键（`Ctrl`/`Alt`/`Shift`/`Super` 等）+ 唯一主键，主键在末尾。守护进程会周期性检查配置并在线重新注册 |
 | `enable_quick_preview` | bool | `true` | 是否在选择器后台读取文件前 8 KiB 生成速览 |
 | `autostart` | bool | `true` | 守护进程启动（`pylaios daemon`）时按该值同步 `HKCU\...\Run\Pylaios`；管理后台开关会同时立即更新注册表与配置 |
 | `incognito` | bool | `false` | 无痕模式：不记录打开历史与频率排序 |
-| `history_days` | `0..=3650` | `30` | 历史保留天数 |
+| `history_days` | `0..=3650` | `30` | 历史保留天数；0 表示不清理已有记录 |
 
 ### 2.2 `[modifiers]`
 
@@ -202,7 +204,7 @@ ignore_patterns = [
 | `name` | string | 必填 | 规则名称（不能为空） |
 | `enabled` | bool | `true` | 是否启用 |
 | `when_profile` | string[] | `[]` | 限定场景；为空表示所有场景 |
-| `ext` | string[] | `[]` | 扩展名列表，可带或不带点，不区分大小写；多选时按主目标扩展名判断 |
+| `ext` | string[] | `[]` | 扩展名列表，可带或不带点，不区分大小写。多选按主目标判断。省略或 `[]` 表示不限后缀，`[""]` 只匹配无后缀文件，`["folder"]` 匹配文件夹 |
 | `dir_paths` | string[] | `[]` | 目录前缀列表；多选时仅按主目标父目录判断 |
 | `dir_recursive` | bool | `true` | 是否包含子目录 |
 | `has_ancestor` | string[] | `[]` | 祖先目录标记文件/目录列表，命中任意一个即可（如 `.git`、`Cargo.toml`、`package.json`） |

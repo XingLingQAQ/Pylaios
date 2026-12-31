@@ -19,6 +19,8 @@ pylaios-ipc = { path = "../../crates/ipc" }
 pylaios-router = { path = "../../crates/router" }
 pylaios-ui = { path = "../../crates/ui" }
 pylaios-win-bridge = { path = "../../crates/win-bridge" }
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tray-icon.workspace = true

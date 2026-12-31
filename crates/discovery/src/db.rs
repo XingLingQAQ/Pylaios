@@ -259,7 +259,8 @@ impl StateStore {
 
         let mut removed = 0usize;
         if !stale_ids.is_empty() {
-            let mut delete_stmt = tx.prepare("DELETE FROM apps WHERE id = ?1 AND source <> 'manual'")?;
+            let mut delete_stmt =
+                tx.prepare("DELETE FROM apps WHERE id = ?1 AND source <> 'manual'")?;
             for id in &stale_ids {
                 removed += delete_stmt.execute([id.as_str()])?;
             }
@@ -273,79 +274,69 @@ impl StateStore {
     }
 
     pub fn list_apps(&self, include_hidden: bool) -> Result<Vec<AppEntry>, StoreError> {
-        let mut stmt = self.conn.prepare("SELECT id, name, pinyin_full, pinyin_abbr, exec_path, aumid, source, default_args, working_dir, icon_location, aliases, hidden, updated_at, category, category_manual FROM apps WHERE ?1 OR hidden = 0 ORDER BY name COLLATE NOCASE")?;
-        let rows = stmt.query_map([include_hidden], |row| {
+        self.read_apps(include_hidden, None)
+    }
+
+    /// Primary-key lookup for launch requests, including legacy app:app: IDs.
+    /// Names and aliases need the entire library to detect ambiguity.
+    pub fn launch_candidates(
+        &self,
+        key: &str,
+        include_hidden: bool,
+    ) -> Result<Vec<AppEntry>, StoreError> {
+        let apps = self.read_apps(include_hidden, Some(key))?;
+        if apps.len() == 1 {
+            Ok(apps)
+        } else {
+            self.list_apps(include_hidden)
+        }
+    }
+
+    fn read_apps(
+        &self,
+        include_hidden: bool,
+        key: Option<&str>,
+    ) -> Result<Vec<AppEntry>, StoreError> {
+        const SELECT: &str = "SELECT id, name, pinyin_full, pinyin_abbr, exec_path, aumid, source, default_args, working_dir, icon_location, aliases, hidden, updated_at, category, category_manual FROM apps WHERE (?1 OR hidden = 0)";
+        // Separate statements let SQLite seek by primary key rather than scan through an OR.
+        let suffix = if key.is_some() {
+            " AND id IN (?2, ?3)"
+        } else {
+            " ORDER BY name COLLATE NOCASE"
+        };
+        let mut stmt = self.conn.prepare(&format!("{SELECT}{suffix}"))?;
+        let mut rows = match key {
+            Some(key) => stmt.query(params![include_hidden, key, key.strip_prefix("app:")])?,
+            None => stmt.query([include_hidden])?,
+        };
+        let mut apps = Vec::new();
+        while let Some(row) = rows.next()? {
+            let exec_path_raw: String = row.get(4)?;
             let source_raw: String = row.get(6)?;
             let default_args_raw: String = row.get(7)?;
             let working_dir_raw: Option<String> = row.get(8)?;
             let aliases_raw: String = row.get(10)?;
-            let hidden_int: i64 = row.get(11)?;
-
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                source_raw,
-                default_args_raw,
-                working_dir_raw,
-                row.get::<_, Option<String>>(9)?,
-                aliases_raw,
-                hidden_int != 0,
-                row.get::<_, i64>(12)?,
-                row.get::<_, String>(13)?,
-                row.get::<_, bool>(14)?,
-            ))
-        })?;
-
-        let mut apps = Vec::new();
-        for item in rows {
-            let (
-                id,
-                name,
-                pinyin_full,
-                pinyin_abbr,
-                exec_path_raw,
-                aumid,
-                source_raw,
-                default_args_raw,
-                working_dir_raw,
-                icon_location,
-                aliases_raw,
-                hidden,
-                updated_at,
-                category,
-                category_manual,
-            ) = item?;
-
-            let source = AppSourceKind::from_db_str(&source_raw)
-                .ok_or(StoreError::InvalidSource(source_raw))?;
-            let exec_path = decode_path_lossless(&exec_path_raw)?;
-            let working_dir = match working_dir_raw {
-                Some(raw) => Some(decode_path_lossless(&raw)?),
-                None => None,
-            };
-            let default_args: Vec<String> = serde_json::from_str(&default_args_raw)?;
-            let aliases: Vec<String> = serde_json::from_str(&aliases_raw)?;
-
+            let category: String = row.get(13)?;
             apps.push(AppEntry {
-                id,
-                name,
-                pinyin_full,
-                pinyin_abbr,
-                exec_path,
-                aumid,
-                source,
-                default_args,
-                working_dir,
-                icon_location,
-                aliases,
-                hidden,
+                id: row.get(0)?,
+                name: row.get(1)?,
+                pinyin_full: row.get(2)?,
+                pinyin_abbr: row.get(3)?,
+                exec_path: decode_path_lossless(&exec_path_raw)?,
+                aumid: row.get(5)?,
+                source: AppSourceKind::from_db_str(&source_raw)
+                    .ok_or(StoreError::InvalidSource(source_raw))?,
+                default_args: serde_json::from_str(&default_args_raw)?,
+                working_dir: working_dir_raw
+                    .as_deref()
+                    .map(decode_path_lossless)
+                    .transpose()?,
+                icon_location: row.get(9)?,
+                aliases: serde_json::from_str(&aliases_raw)?,
+                hidden: row.get::<_, i64>(11)? != 0,
+                updated_at: row.get(12)?,
                 category: category::normalize_category(&category),
-                category_manual,
-                updated_at,
+                category_manual: row.get(14)?,
             });
         }
         Ok(apps)
@@ -366,7 +357,9 @@ impl StateStore {
                 .collect::<Result<Vec<_>, _>>()?;
             for path in categories {
                 let new = change.remap(&path).unwrap_or_else(|| match change {
-                    CategoryChange::Delete(branch) if branch.contains('/') => category::root(branch).into(),
+                    CategoryChange::Delete(branch) if branch.contains('/') => {
+                        category::root(branch).into()
+                    }
                     _ => category::OTHER.into(),
                 });
                 if new != path {
@@ -434,17 +427,17 @@ impl StateStore {
         new_id: &str,
         updated: &AppEntry,
     ) -> Result<(), StoreError> {
-        if old_id == new_id {
-            self.upsert_apps(std::slice::from_ref(updated))?;
-            return Ok(());
-        }
-        let prev_raw = std::fs::read_to_string(config_file).ok();
+        let prev_raw = if old_id != new_id {
+            std::fs::read_to_string(config_file).ok()
+        } else {
+            None
+        };
         let tx = self.conn.transaction()?;
         {
             let args_json = serde_json::to_string(&updated.default_args)?;
             let aliases_json = serde_json::to_string(&updated.aliases)?;
             let working_dir = updated.working_dir.as_deref().map(encode_path_lossless);
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE apps SET id=?1, name=?2, pinyin_full=?3, pinyin_abbr=?4, exec_path=?5, aumid=?6, source=?7, default_args=?8, working_dir=?9, icon_location=?10, aliases=?11, hidden=?12, updated_at=?13, category=?14, category_manual=?15 WHERE id=?16",
                 params![
                     new_id,
@@ -465,9 +458,18 @@ impl StateStore {
                     old_id,
                 ],
             )?;
+            if changed != 1 {
+                return Err(StoreError::InvalidArgument(
+                    "应用已不存在，请刷新应用库".into(),
+                ));
+            }
+            if old_id == new_id {
+                tx.commit()?;
+                return Ok(());
+            }
             tx.execute(
-                "UPDATE open_history SET app_or_profile_id = ?1 WHERE app_or_profile_id = ?2",
-                params![new_id, old_id],
+                "UPDATE open_history SET app_or_profile_id = ?1 WHERE app_or_profile_id IN (?2, ?3)",
+                params![new_id, old_id, format!("app:{old_id}")],
             )?;
         }
         pylaios_core::config::rename_app_references(config_file, old_id, new_id)?;
@@ -518,6 +520,9 @@ impl StateStore {
 
     /// 清理早于 `now_unix - keep_days * 86400` 的历史打开记录。
     pub fn prune_history(&self, keep_days: u32, now_unix: i64) -> Result<usize, StoreError> {
+        if keep_days == 0 {
+            return Ok(0);
+        }
         let retention_secs = i64::from(keep_days).saturating_mul(86_400);
         let cutoff = now_unix.saturating_sub(retention_secs);
         let deleted = self
@@ -564,16 +569,13 @@ impl StateStore {
     ) -> Result<std::collections::HashMap<String, f64>, StoreError> {
         let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
         let mut scores = std::collections::HashMap::new();
-        if clean_ext.is_empty() {
-            return Ok(scores);
-        }
-
         let mut stmt = self.conn.prepare(
             "SELECT dir_hash, app_or_profile_id, timestamp FROM open_history
-             WHERE ext = ?1
-             ORDER BY timestamp DESC LIMIT 500",
+             WHERE ext = ?1 AND (?1 <> 'url' OR (dir_hash = '') = ?2)
+             ORDER BY timestamp DESC, id DESC LIMIT 500",
         )?;
-        let rows = stmt.query_map([clean_ext], |row| {
+        // Web visits have no directory fingerprint, local .url shortcuts do.
+        let rows = stmt.query_map(params![clean_ext, dir_hash.is_empty()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -591,10 +593,8 @@ impl StateStore {
                 1.0
             };
             let delta = dir_boost * decay;
-            *scores.entry(app_ref.clone()).or_insert(0.0) += delta;
-            if let Some(stripped) = app_ref.strip_prefix("app:") {
-                *scores.entry(stripped.to_string()).or_insert(0.0) += delta;
-            }
+            // Keep a single score per stored reference. The resolver understands legacy app:app: IDs.
+            *scores.entry(app_ref).or_insert(0.0) += delta;
         }
         Ok(scores)
     }
@@ -667,7 +667,7 @@ impl StateStore {
     }
 
     /// 仅读取已命中的 RGBA 图标缓存（不执行 GDI/Shell 提取、不写数据库）。
-    /// 供选择器冷启动首帧在 GPUI 初始化期间并行预取；缺失或损坏条目留给后台加载线程增量补齐。
+    /// 适用于不应触发图标提取或缓存写入的读取操作。
     pub fn load_cached_icons(
         &self,
         apps: &[AppEntry],
@@ -703,6 +703,14 @@ impl StateStore {
     pub fn load_or_extract_icons(
         &mut self,
         apps: &[AppEntry],
+    ) -> Result<IconLoadOutcome, StoreError> {
+        self.load_or_extract_icon_refs(apps)
+    }
+
+    /// Batch the requested subset without copying every entry from the shared icon index.
+    pub fn load_or_extract_icon_refs<'a>(
+        &mut self,
+        apps: impl IntoIterator<Item = &'a AppEntry>,
     ) -> Result<IconLoadOutcome, StoreError> {
         let mut outcome = IconLoadOutcome::default();
         let mut pending_writes: Vec<(String, i32, i64, CachedIcon)> = Vec::new();
@@ -771,9 +779,8 @@ impl StateStore {
         if !damaged_rows.is_empty() || !pending_writes.is_empty() {
             let tx = self.conn.transaction()?;
             {
-                let mut delete_stmt = tx.prepare(
-                    "DELETE FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2",
-                )?;
+                let mut delete_stmt =
+                    tx.prepare("DELETE FROM icon_cache WHERE source_key = ?1 AND icon_index = ?2")?;
                 for (source_key, icon_index) in &damaged_rows {
                     delete_stmt.execute(params![source_key, icon_index])?;
                 }
@@ -863,7 +870,8 @@ impl StateStore {
             let mut matched = Vec::new();
             for row in rows {
                 let stored = row?;
-                let stored_path = decode_path_lossless(&stored).unwrap_or_else(|_| PathBuf::from(&stored));
+                let stored_path =
+                    decode_path_lossless(&stored).unwrap_or_else(|_| PathBuf::from(&stored));
                 if Self::normalize_path_for_compare(&stored_path) == target {
                     matched.push(stored);
                 }
@@ -1298,7 +1306,11 @@ mod tests {
             exec_path: PathBuf::from(format!(r"C:\Apps\{name}.exe")),
             aumid: None,
             source,
-            default_args: vec!["--flag".to_string(), "a,b\u{1f}c".to_string(), "".to_string()],
+            default_args: vec![
+                "--flag".to_string(),
+                "a,b\u{1f}c".to_string(),
+                "".to_string(),
+            ],
             working_dir: None,
             icon_location: None,
             aliases: vec!["alias,1".to_string(), "alias \"2\"".to_string()],
@@ -1593,6 +1605,7 @@ mod tests {
             )
             .unwrap();
 
+        assert_eq!(store.prune_history(0, now).unwrap(), 0);
         let deleted = store.prune_history(30, now).unwrap();
         assert_eq!(deleted, 1);
 
@@ -1630,12 +1643,16 @@ mod tests {
             .put_cached_icon(r"C:\Tools\demo.exe", 0, 1000, &icon)
             .unwrap();
         assert_eq!(
-            store.get_cached_icon(r"C:\Tools\demo.exe", 0, 1000).unwrap(),
+            store
+                .get_cached_icon(r"C:\Tools\demo.exe", 0, 1000)
+                .unwrap(),
             Some(icon.clone())
         );
         // mtime 变更应未命中
         assert_eq!(
-            store.get_cached_icon(r"C:\Tools\demo.exe", 0, 2000).unwrap(),
+            store
+                .get_cached_icon(r"C:\Tools\demo.exe", 0, 2000)
+                .unwrap(),
             None
         );
         // 写入新 mtime 应替换旧缓存
@@ -1648,11 +1665,15 @@ mod tests {
             .put_cached_icon(r"C:\Tools\demo.exe", 0, 2000, &icon2)
             .unwrap();
         assert_eq!(
-            store.get_cached_icon(r"C:\Tools\demo.exe", 0, 1000).unwrap(),
+            store
+                .get_cached_icon(r"C:\Tools\demo.exe", 0, 1000)
+                .unwrap(),
             None
         );
         assert_eq!(
-            store.get_cached_icon(r"C:\Tools\demo.exe", 0, 2000).unwrap(),
+            store
+                .get_cached_icon(r"C:\Tools\demo.exe", 0, 2000)
+                .unwrap(),
             Some(icon2)
         );
 
@@ -1673,7 +1694,9 @@ mod tests {
         let store = StateStore::open(&db_path).unwrap();
         assert!(!store.is_dir_config_trusted(&dir, "abc123").unwrap());
 
-        store.trust_dir_config(&dir, "abc123", 1_700_000_000).unwrap();
+        store
+            .trust_dir_config(&dir, "abc123", 1_700_000_000)
+            .unwrap();
         assert!(store.is_dir_config_trusted(&dir, "abc123").unwrap());
         // 内容变更导致 SHA-256 变化时必须拒绝信任
         assert!(!store.is_dir_config_trusted(&dir, "def456").unwrap());
@@ -1700,7 +1723,9 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let db_path = root.join("state.db");
         let store = StateStore::open(&db_path).unwrap();
-        store.trust_dir_config(&project, "abc123", 1_700_000_000).unwrap();
+        store
+            .trust_dir_config(&project, "abc123", 1_700_000_000)
+            .unwrap();
 
         // 删除项目目录后，用大小写/末尾斜杠不同的路径撤销信任也必须成功
         std::fs::remove_dir_all(&project).unwrap();
@@ -1749,13 +1774,50 @@ mod tests {
     }
 
     #[test]
+    fn history_separates_shortcuts_web_and_extensionless_entries() {
+        let store = StateStore::open(Path::new(":memory:")).unwrap();
+        let now = 1_700_000_000;
+        store.record_open("url", "", "app:web", now).unwrap();
+        store.record_open("url", "dir", "app:file", now).unwrap();
+        store.record_open("", "dir", "app:bare", now).unwrap();
+        for (ext, dir, id) in [
+            ("url", "", "app:web"),
+            ("url", "dir", "app:file"),
+            ("", "dir", "app:bare"),
+        ] {
+            let scores = store.query_ext_frecency(ext, dir, now).unwrap();
+            assert_eq!(scores.len(), 1);
+            assert!(scores.contains_key(id));
+        }
+    }
+
+    #[test]
+    fn editing_a_removed_app_does_not_recreate_or_retarget_it() {
+        let mut store = StateStore::open(Path::new(":memory:")).unwrap();
+        let updated = make_entry("app:new", "Edited", AppSourceKind::Manual);
+        for old in ["app:new", "app:old"] {
+            assert!(
+                store
+                    .rekey_app(Path::new("unused"), old, &updated.id, &updated)
+                    .is_err()
+            );
+        }
+        assert!(store.list_apps(true).unwrap().is_empty());
+    }
+
+    #[test]
     fn frecency_query_normalizes_ext_case_and_leading_dot() {
         let store = StateStore::open(Path::new(":memory:")).unwrap();
         let now = 1_700_000_000i64;
         store.record_open("d", "hash1", "app:test", now).unwrap();
         let scores = store.query_ext_frecency(".D", "hash1", now).unwrap();
         assert!(scores.get("app:test").copied().unwrap_or(0.0) > 0.0);
-        assert!(store.query_ext_frecency("txt", "hash1", now).unwrap().is_empty());
+        assert!(
+            store
+                .query_ext_frecency("txt", "hash1", now)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(windows)]

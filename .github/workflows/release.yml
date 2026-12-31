@@ -100,6 +100,16 @@ jobs:
           if (-not (Test-Path $exePath)) { throw "Missing $exePath" }
           if (-not (Test-Path $dllPath)) { throw "Missing $dllPath" }
 
+          $machine = if ($arch -eq 'arm64') { 0xaa64 } else { 0x8664 }
+          foreach ($path in @($exePath, $dllPath)) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $path).Path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+            if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+                [BitConverter]::ToUInt16($bytes, $pe + 4) -ne $machine) {
+              throw "Unexpected PE architecture for $path ($arch)"
+            }
+          }
+
           $outDir = Join-Path $env:RUNNER_TEMP "pylaios-release-$arch"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
@@ -111,7 +121,11 @@ jobs:
           $extStage = Join-Path $env:RUNNER_TEMP "pylaios-shell-ext-$arch"
           New-Item -ItemType Directory -Force -Path $extStage | Out-Null
           Copy-Item -LiteralPath $dllPath -Destination (Join-Path $extStage "pylaios_shell_ext.dll")
-          Copy-Item -LiteralPath "extensions\shell-ext\AppxManifest.xml" -Destination (Join-Path $extStage "AppxManifest.xml")
+          [xml]$manifest = Get-Content -Raw -LiteralPath "extensions\shell-ext\AppxManifest.xml"
+          $manifest.Package.Identity.ProcessorArchitecture = $arch
+          $manifest.Package.Identity.Version = $tag.TrimStart('v').Split('-')[0] + '.0'
+          $manifest.Save((Join-Path $extStage "AppxManifest.xml"))
+          Copy-Item -LiteralPath "extensions\shell-ext\Assets" -Destination $extStage -Recurse
           Copy-Item -LiteralPath "scripts\register-shell-ext.ps1" -Destination (Join-Path $extStage "register-shell-ext.ps1")
           Copy-Item -LiteralPath "scripts\unregister-shell-ext.ps1" -Destination (Join-Path $extStage "unregister-shell-ext.ps1")
           Compress-Archive -Path (Join-Path $extStage "*") -DestinationPath (Join-Path $outDir "$stem-shell-ext.zip") -Force
@@ -212,6 +226,11 @@ jobs:
           else:
               lines.append(f"## 更新内容（{tag}）")
           lines.append("")
+
+          highlights = Path(f"docs/releases/{tag}.md")
+          if highlights.is_file():
+              lines.append(highlights.read_text(encoding="utf-8").strip())
+              lines.append("")
 
           sections = [
               ("新功能", groups["feat"]),

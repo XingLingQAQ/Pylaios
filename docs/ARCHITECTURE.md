@@ -15,7 +15,7 @@
 | 领域 | 选型 |
 | --- | --- |
 | 语言与构建 | Rust 2024 Edition，Cargo Workspace |
-| GUI | `gpui-kit`（原生 Picker 浮层与管理后台） |
+| GUI | Rust + GPUI 原生窗口与控件，内嵌 Phosphor SVG 图标 |
 | Win32 / COM / WinRT 交互 | `windows` / `windows-core` 0.58 |
 | 配置与无损编辑 | `serde` + `toml` + `toml_edit` |
 | 本地存储 | `rusqlite`（bundled SQLite） |
@@ -43,11 +43,10 @@ OpenFlow/
 ├── extensions/
 │   └── shell-ext/     # Windows 11 IExplorerCommand 右键扩展 DLL 与 Sparse MSIX 清单
 ├── scripts/           # 现代右键扩展的打包/签名/注册与卸载脚本
-├── assets/            # 应用图标等静态资源
-└── ui-design/         # 早期界面设计原型（仅作视觉参考，不参与构建）
+└── assets/            # 应用图标等静态资源
 ```
 
-依赖方向保持单向：`daemon` → `ui` / `router` / `discovery` / `executor` / `win-bridge` / `ipc` / `core`；`ui` → `core` / `discovery` / `router`；其余 crate 仅依赖 `core`。`win-bridge` 与 `shell-ext` 不依赖 UI，便于独立测试与复用。
+依赖方向保持单向：`daemon` → `ui` / `router` / `discovery` / `executor` / `win-bridge` / `ipc` / `core`；`ui` → `core` / `discovery` / `router` / `executor`；其余 crate 仅依赖 `core`。`win-bridge` 与 `shell-ext` 不依赖 UI，便于独立测试与复用。
 
 ## 4. 进程模型与入口
 
@@ -58,11 +57,19 @@ OpenFlow/
 | 管理后台（Console） | 无参数或 `console` | 打开独立图形窗口，管理应用库、规则、历史与系统集成 |
 | 守护进程（Daemon） | `daemon` 或开机自启项 `"pylaios.exe" daemon` | 单实例常驻：托盘图标、全局热键、Named Pipe 服务、目录监听、预热选择器宿主 |
 | 选择器（Picker） | `pick` / `route` 回退 | 独立 GPUI 浮层进程；由 `pick` 直接唤起或由守护进程/宿主通过管道唤醒 |
-| 预热宿主（PickerHost） | `picker-host`（隐藏子命令，由守护进程拉起） | 预先初始化 GPUI 与图标缓存，监听 `\\.\pipe\pylaios-picker-<sid>`，收到 `ShowPicker` 后原位复用浮层 |
+| 预热宿主（PickerHost） | `picker-host`（隐藏子命令，由守护进程拉起） | 预先初始化 GPUI 窗口，监听 `\\.\pipe\pylaios-picker-<sid>`，收到 `ShowPicker` 后原位复用浮层 |
 | COM 服务端 | 系统向进程追加 `-Embedding` / `/Embedding` | 注册 `IClassFactory`，实现 `IExecuteCommand`、`IObjectWithSelection` 等接口，将系统传入文件转发给守护进程 |
 | 命令行客户端 | `route` / `scan` / `search` / `open` / `trust` 等 | 短生命周期进程，直接读写本地文件或与守护进程通过 Named Pipe 通信 |
 
-### 4.1 Named Pipe 协议
+### 4.1 桌面窗口与数据
+
+管理后台、选择器及安装向导由 GPUI 在本地绘制。三种窗口共用颜色、输入框、图标和窗口控件，界面代码位于 crates/ui/src/window/。后台线程串行执行配置与数据库操作，使用内存通道将结果送回 GPUI。应用库通过 Arc 共享，列表与网格只布局可见行和少量缓冲行，图标按需异步读取。预热宿主收到请求才加载应用库；隐藏时释放本次预览、应用列表及图标，会话编号隔离迟到的回复。
+
+动效由 crates/ui/src/window/motion.rs 在 GPUI 窗口内计算。弹簧换向时保留当前位置和速度，布局切换从实际绘制边界计算位移。应用库与选择器按固定行高只布局可见项，详情栏改变宽度时不重新测量全表。鼠标滚轮按帧减速，触控板和滚动条仍直接跟手。动画到达终点就停止请求帧；安装和下载的进度提示只在任务运行时循环。界面动画默认开启，只有选择「跟随系统」时才读取 Windows 的客户区动画偏好。
+
+管理后台的规则试走使用路由引擎和表单里的模拟元数据，不读取示例路径，也不启动应用。
+
+### 4.2 Named Pipe 协议
 
 - 守护进程管道：`\\.\pipe\pylaios-ipc-<当前用户 SID>`
 - 选择器宿主管道：`\\.\pipe\pylaios-picker-<当前用户 SID>`
@@ -122,7 +129,7 @@ OpenFlow/
 
 ### 6.2 去重与失败语义
 
-- 同一可执行文件的多来源条目按来源优先级与有无独立参数合并；同一安装目录内嵌套的同名主程序会合并为顶层入口。
+- 同一可执行文件的多来源条目按来源优先级与有无独立参数合并；嵌套主程序只在文件名和清洗后参数均相同的组内比较，手动条目不参与嵌套合并。
 - 每个来源返回 `complete: true/false` 或 `Err`：
   - **部分失败**（如某个子目录/快捷方式读取失败）：仅将来源标记为 `partial`，保留已发现条目；
   - **来源失败**：该来源标记为 `failed`，合并阶段不清除其旧记录；
@@ -131,7 +138,8 @@ OpenFlow/
 
 ### 6.3 搜索、图标与监听
 
-- 入库时预生成拼音全拼与首字母（`pinyin_full` / `pinyin_abbr`），检索使用 `nucleo-matcher` 进行模糊匹配，并支持名称、别名与精确 ID。
+- 入库时预生成拼音全拼与首字母（`pinyin_full` / `pinyin_abbr`），命令行使用 `nucleo-matcher`。桌面搜索使用 `pinyin-pro`，按查询拆分关键词并复用字段索引。大应用库的列表与网格只渲染可见行和相邻缓冲行。
+- 启动时按应用 ID 查询 SQLite 主键。按名称或别名匹配时仍检查完整候选集，以识别歧义；规则限定候选时，启动前重新读取完整可见库并验证范围。
 - 图标按 `(source_key, icon_index, mtime)` 缓存在 `icon_cache` 表，以 32 位 RGBA 像素块保存；文件时间戳不变时直接读缓存。
 - 守护进程启动目录监听器（`AppDirWatcher`），监听开始菜单、Scoop `shims` 与自定义目录，防抖后增量同步 SQLite。
 
@@ -185,7 +193,7 @@ OpenFlow/
 ### 9.1 选择器（Picker）
 
 - 三种布局：`grid`、`list`（默认）、`pie`；三种主题：`light`、`dark`、`system`；两种出现位置：`screen_center`（默认）、`cursor_near`。
-- 键盘操作：`↑`/`↓` 移动选中项，`Enter` 启动当前应用，`Esc` 关闭（在启动方案子视图内返回上一级），`→` 进入所选应用的启动方案子视图，`←` 返回，`Alt+1`～`Alt+9` 直接启动前 9 个可见候选；搜索框回车等同 `Enter`。
+- 键盘操作：`↑`/`↓` 移动选中项，`Enter` 启动当前应用，`Esc` 关闭（在启动方案子视图内返回上一级），`→` 进入所选应用的启动方案子视图，`←` 返回，`Alt+1`～`Alt+9` 直接启动筛选结果中前 9 个候选，`Page Up`/`Page Down` 翻页，空搜索时 `Home`/`End` 跳到首尾；搜索框回车等同 `Enter`。
 - 推荐排序依据规则置顶/筛选、Windows 推荐、历史频率与分类偏置等分层权重计算。
 - 预热宿主（`picker-host`）收到 `ShowPicker` 后原位刷新数据与图标；后台图标/文件速览事件带代次标识，旧请求的迟到事件会被丢弃。
 

@@ -1,5 +1,5 @@
 use crate::context::RequestContext;
-use pylaios_core::{PylaiosConfig, RuleAction};
+use pylaios_core::{PylaiosConfig, RoutingRule, RuleAction};
 use std::path::Path;
 use thiserror::Error;
 
@@ -67,120 +67,218 @@ pub fn evaluate_rules(
             continue;
         }
 
-        // 1. 场景配置（Profile）
-        if !rule.when_profile.is_empty()
-            && !rule
-                .when_profile
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(&ctx.active_profile))
-        {
+        if rule_miss(rule, ctx, primary, has_any_ancestor_marker)?.is_some() {
             continue;
         }
 
-        // 2. 扩展名
-        if !rule.ext.is_empty()
-            && !rule
-                .ext
-                .iter()
-                .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ctx.primary_ext))
-        {
-            continue;
-        }
-
-        // 2.5 特定目录路由（支持递归子目录或仅当前目录）
-        if !rule.dir_paths.is_empty() && !matches_any_dir_path(primary, &rule.dir_paths, rule.dir_recursive) {
-            continue;
-        }
-
-        // 3. 多选文件数量
-        if let Some(expected_count) = rule.file_count
-            && ctx.targets.len() != expected_count
-        {
-            continue;
-        }
-
-        // 4. 最小文件体积（阈值格式无效视为该规则不匹配，避免单条坏规则阻断全部路由）
-        if let Some(min_size_raw) = &rule.min_size {
-            let Some(threshold) = parse_size_threshold(min_size_raw) else {
-                continue;
-            };
-            if let Some(err) = &ctx.size_error {
-                return Err(RouterError::EnrichmentUnavailable {
-                    rule_name: rule.name.clone(),
-                    condition: "min_size",
-                    detail: err.clone(),
-                });
-            }
-            match ctx.size_bytes {
-                Some(sz) if sz >= threshold => {}
-                _ => continue,
-            }
-        }
-
-        // 5. Magic Bytes MIME 前缀
-        if let Some(prefix) = &rule.mime_prefix {
-            if let Some(err) = &ctx.mime_error {
-                return Err(RouterError::EnrichmentUnavailable {
-                    rule_name: rule.name.clone(),
-                    condition: "mime_prefix",
-                    detail: err.clone(),
-                });
-            }
-            let prefix_lower = prefix.trim().to_ascii_lowercase();
-            match &ctx.mime_type {
-                Some(mime) if mime.to_ascii_lowercase().starts_with(&prefix_lower) => {}
-                _ => continue,
-            }
-        }
-
-        // 6. NTFS Zone.Identifier 安全区域下限
-        if let Some(min_zone) = rule.zone_id_min {
-            if let Some(err) = &ctx.zone_error {
-                return Err(RouterError::EnrichmentUnavailable {
-                    rule_name: rule.name.clone(),
-                    condition: "zone_id_min",
-                    detail: err.clone(),
-                });
-            }
-            match ctx.zone_id {
-                Some(z) if z >= min_zone => {}
-                _ => continue,
-            }
-        }
-
-        // 7. 活跃进程检测
-        if let Some(proc_name) = &rule.when_process_running {
-            if let Some(err) = &ctx.process_error {
-                return Err(RouterError::EnrichmentUnavailable {
-                    rule_name: rule.name.clone(),
-                    condition: "when_process_running",
-                    detail: err.clone(),
-                });
-            }
-            let needle = proc_name.trim().to_ascii_lowercase();
-            if !ctx.running_processes.contains(&needle) {
-                continue;
-            }
-        }
-
-        // 8. 祖先目录项目标记文件（严格区分 NotFound 与 I/O 错误）
-        if !rule.has_ancestor.is_empty() {
-            match has_any_ancestor_marker(primary, &rule.has_ancestor) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(err) => {
-                    return Err(RouterError::AncestorCheckFailed {
-                        rule_name: rule.name.clone(),
-                        detail: err.to_string(),
-                    });
-                }
-            }
-        }
-
-        return decide(&rule.name, rule.action, rule.target.as_deref(), &rule.candidates, ctx.modifiers.shift, ctx.zone_id);
+        return decide(
+            &rule.name,
+            rule.action,
+            rule.target.as_deref(),
+            &rule.candidates,
+            ctx.modifiers.shift,
+            ctx.zone_id,
+        );
     }
 
     Ok(RouteDecision::FallbackPicker)
+}
+
+/// Trace real rule conditions using the metadata supplied in the preview form.
+/// Synthetic paths are not opened and their ancestor markers are not read from disk.
+pub fn trace_file_rules(
+    cfg: &PylaiosConfig,
+    ctx: &RequestContext,
+    ancestors: &[String],
+) -> Result<RuleTrace, RouterError> {
+    let primary = ctx.targets.first().ok_or(RouterError::EmptyTargets)?;
+    let mut trace = RuleTrace::default();
+    for (i, rule) in cfg.rules.iter().enumerate() {
+        let verdict = if trace.hit.is_some() {
+            ("skipped", String::new())
+        } else if !rule.enabled {
+            ("off", "已停用".to_owned())
+        } else if let Some(reason) = rule_miss(rule, ctx, primary, |_, markers| {
+            Ok(markers
+                .iter()
+                .any(|marker| ancestors.iter().any(|a| a.eq_ignore_ascii_case(marker))))
+        })? {
+            ("miss", reason.explain(ctx))
+        } else {
+            decide(
+                &rule.name,
+                rule.action,
+                rule.target.as_deref(),
+                &rule.candidates,
+                ctx.modifiers.shift,
+                ctx.zone_id,
+            )?;
+            trace.hit = Some(i);
+            ("hit", "命中".to_owned())
+        };
+        trace.verdicts.push(verdict);
+    }
+    Ok(trace)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RuleTrace {
+    pub hit: Option<usize>,
+    pub verdicts: Vec<(&'static str, String)>,
+}
+
+enum Miss<'a> {
+    Scene,
+    Extension,
+    Directory,
+    Count,
+    InvalidSize,
+    Size(&'a str),
+    Mime(&'a str),
+    Zone,
+    Process(&'a str),
+    Ancestors(&'a [String]),
+}
+
+impl Miss<'_> {
+    fn explain(self, ctx: &RequestContext) -> String {
+        match self {
+            Self::Scene => format!("当前场景是 {}", ctx.active_profile),
+            Self::Extension if ctx.primary_ext.is_empty() => "没有后缀".into(),
+            Self::Extension => format!("后缀是 .{}", ctx.primary_ext),
+            Self::Directory => "不在限定目录里".into(),
+            Self::Count => format!("选中了 {} 个文件", ctx.targets.len()),
+            Self::InvalidSize => "体积阈值格式无效".into(),
+            Self::Size(limit) => format!("体积不到 {limit}"),
+            Self::Mime(prefix) => format!("类型不是 {prefix}"),
+            Self::Zone => "来源区域不符合条件".into(),
+            Self::Process(name) => format!("{name} 没在运行"),
+            Self::Ancestors(markers) => format!("上级目录没有 {}", markers.join(" / ")),
+        }
+    }
+}
+
+fn rule_miss<'a>(
+    rule: &'a RoutingRule,
+    ctx: &RequestContext,
+    primary: &Path,
+    ancestor_matches: impl FnOnce(&Path, &[String]) -> std::io::Result<bool>,
+) -> Result<Option<Miss<'a>>, RouterError> {
+    // 1. 场景配置（Profile）
+    if !rule.when_profile.is_empty()
+        && !rule
+            .when_profile
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&ctx.active_profile))
+    {
+        return Ok(Some(Miss::Scene));
+    }
+
+    // 2. 扩展名
+    if !rule.ext.is_empty()
+        && !rule.ext.iter().any(|e| {
+            e.trim_start_matches('.')
+                .eq_ignore_ascii_case(&ctx.primary_ext)
+        })
+    {
+        return Ok(Some(Miss::Extension));
+    }
+
+    // 2.5 特定目录路由（支持递归子目录或仅当前目录）
+    if !rule.dir_paths.is_empty()
+        && !matches_any_dir_path(primary, &rule.dir_paths, rule.dir_recursive)
+    {
+        return Ok(Some(Miss::Directory));
+    }
+
+    // 3. 多选文件数量
+    if let Some(expected_count) = rule.file_count
+        && ctx.targets.len() != expected_count
+    {
+        return Ok(Some(Miss::Count));
+    }
+
+    // 4. 最小文件体积（阈值格式无效视为该规则不匹配，避免单条坏规则阻断全部路由）
+    if let Some(min_size_raw) = &rule.min_size {
+        let Some(threshold) = parse_size_threshold(min_size_raw) else {
+            return Ok(Some(Miss::InvalidSize));
+        };
+        if let Some(err) = &ctx.size_error {
+            return Err(RouterError::EnrichmentUnavailable {
+                rule_name: rule.name.clone(),
+                condition: "min_size",
+                detail: err.clone(),
+            });
+        }
+        match ctx.size_bytes {
+            Some(sz) if sz >= threshold => {}
+            _ => return Ok(Some(Miss::Size(min_size_raw))),
+        }
+    }
+
+    // 5. Magic Bytes MIME 前缀
+    if let Some(prefix) = &rule.mime_prefix {
+        if let Some(err) = &ctx.mime_error {
+            return Err(RouterError::EnrichmentUnavailable {
+                rule_name: rule.name.clone(),
+                condition: "mime_prefix",
+                detail: err.clone(),
+            });
+        }
+        let prefix_lower = prefix.trim().to_ascii_lowercase();
+        match &ctx.mime_type {
+            Some(mime) if mime.to_ascii_lowercase().starts_with(&prefix_lower) => {}
+            _ => return Ok(Some(Miss::Mime(prefix))),
+        }
+    }
+
+    // 6. NTFS Zone.Identifier 安全区域下限
+    if let Some(min_zone) = rule.zone_id_min {
+        if let Some(err) = &ctx.zone_error {
+            return Err(RouterError::EnrichmentUnavailable {
+                rule_name: rule.name.clone(),
+                condition: "zone_id_min",
+                detail: err.clone(),
+            });
+        }
+        match ctx.zone_id {
+            Some(z) if z >= min_zone => {}
+            _ => return Ok(Some(Miss::Zone)),
+        }
+    }
+
+    // 7. 活跃进程检测
+    if let Some(proc_name) = &rule.when_process_running {
+        if let Some(err) = &ctx.process_error {
+            return Err(RouterError::EnrichmentUnavailable {
+                rule_name: rule.name.clone(),
+                condition: "when_process_running",
+                detail: err.clone(),
+            });
+        }
+        let needle = proc_name.trim().to_ascii_lowercase();
+        if !ctx.running_processes.contains(&needle) {
+            return Ok(Some(Miss::Process(proc_name)));
+        }
+    }
+
+    // 8. 祖先目录项目标记文件（严格区分 NotFound 与 I/O 错误）
+    if !rule.has_ancestor.is_empty() {
+        match ancestor_matches(primary, &rule.has_ancestor) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(Some(Miss::Ancestors(&rule.has_ancestor)));
+            }
+            Err(err) => {
+                return Err(RouterError::AncestorCheckFailed {
+                    rule_name: rule.name.clone(),
+                    detail: err.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 pub(crate) fn decide(
@@ -318,9 +416,7 @@ pub fn format_decision_summary(decision: &RouteDecision, ext: &str) -> String {
             )
         }
         RouteDecision::BlockWarn {
-            rule_name,
-            zone_id,
-            ..
+            rule_name, zone_id, ..
         } => {
             let zone_note = zone_id
                 .map(|z| format!("，来源安全区域 ZoneId={z}"))
@@ -374,6 +470,29 @@ mod tests {
     }
 
     #[test]
+    fn extensionless_is_not_a_catch_all() {
+        let cfg: PylaiosConfig = toml::from_str(
+            "[[rules]]
+name='bare'
+ext=['']
+action='open'
+target='app:editor'",
+        )
+        .unwrap();
+        let mut ctx = sample_ctx();
+        assert_eq!(
+            evaluate_rules(&cfg, &ctx).unwrap(),
+            RouteDecision::FallbackPicker
+        );
+        ctx.primary_ext.clear();
+        ctx.targets = vec![PathBuf::from("README")];
+        assert!(matches!(
+            evaluate_rules(&cfg, &ctx).unwrap(),
+            RouteDecision::SilentOpen { .. }
+        ));
+    }
+
+    #[test]
     fn evaluates_multi_dimensional_rule_and_shift_override() {
         let mut cfg = PylaiosConfig::default();
         cfg.rules.push(RoutingRule {
@@ -415,6 +534,40 @@ mod tests {
                 forced_by_shift: true,
             }
         );
+    }
+
+    #[test]
+    fn trace_uses_real_conditions_and_synthetic_ancestor_markers() {
+        let cfg: PylaiosConfig = toml::from_str(
+            r#"
+            [[rules]]
+            name = 'Disabled'
+            enabled = false
+            action = 'block_warn'
+            [[rules]]
+            name = 'Large log'
+            ext = ['.LOG']
+            min_size = '20MB'
+            mime_prefix = ' TEXT/ '
+            has_ancestor = ['Cargo.toml']
+            action = 'open'
+            target = 'app:log'
+            [[rules]]
+            name = 'Fallback'
+            action = 'block_warn'
+        "#,
+        )
+        .unwrap();
+        let ctx = sample_ctx();
+        let hit = trace_file_rules(&cfg, &ctx, &["CARGO.TOML".into()]).unwrap();
+        assert_eq!(hit.hit, Some(1));
+        assert_eq!(
+            hit.verdicts.iter().map(|v| v.0).collect::<Vec<_>>(),
+            ["off", "hit", "skipped"]
+        );
+        let miss = trace_file_rules(&cfg, &ctx, &[]).unwrap();
+        assert_eq!(miss.hit, Some(2));
+        assert_eq!(miss.verdicts[1], ("miss", "上级目录没有 Cargo.toml".into()));
     }
 
     #[test]
@@ -481,7 +634,10 @@ mod tests {
 
         // 非递归时不匹配子目录
         ctx.targets = vec![std::path::PathBuf::from(r"D:\Project\OpenFlow\src\main.rs")];
-        assert_eq!(evaluate_rules(&cfg, &ctx).unwrap(), RouteDecision::FallbackPicker);
+        assert_eq!(
+            evaluate_rules(&cfg, &ctx).unwrap(),
+            RouteDecision::FallbackPicker
+        );
 
         // 开启递归后匹配子目录
         cfg.rules[0].dir_recursive = true;
@@ -492,7 +648,10 @@ mod tests {
 
         // 防止前缀误匹配 D:\Project\OpenFlow2
         ctx.targets = vec![std::path::PathBuf::from(r"D:\Project\OpenFlow2\main.rs")];
-        assert_eq!(evaluate_rules(&cfg, &ctx).unwrap(), RouteDecision::FallbackPicker);
+        assert_eq!(
+            evaluate_rules(&cfg, &ctx).unwrap(),
+            RouteDecision::FallbackPicker
+        );
     }
 
     #[test]

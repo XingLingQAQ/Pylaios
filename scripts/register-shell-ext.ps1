@@ -6,6 +6,7 @@
     2. 定位 Windows SDK 的 MakeAppx.exe 与 SignTool.exe。
     3. 基于 extensions\shell-ext\AppxManifest.xml 打包 Sparse MSIX 并使用开发自签名证书签名。
     4. 通过 Add-AppxPackage -ExternalLocation 注册到当前用户。
+    使用发布版扩展 ZIP 时，将它解压到 pylaios.exe 所在目录再运行本脚本，无需 Cargo。
 .PARAMETER SkipBuild
     跳过 cargo build --release，直接使用已有 target\release 产物。
 .PARAMETER CertThumbprint
@@ -20,13 +21,22 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$ReleaseDir = Join-Path $RepoRoot "target\release"
-$ShellExtDir = Join-Path $RepoRoot "extensions\shell-ext"
+$Bundle = Test-Path -LiteralPath (Join-Path $PSScriptRoot "AppxManifest.xml") -PathType Leaf
+if ($Bundle) {
+    $ReleaseDir = $PSScriptRoot
+    $ShellExtDir = $PSScriptRoot
+    $WorkDir = Join-Path $PSScriptRoot "target"
+    $SkipBuild = $true
+} else {
+    $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+    $WorkDir = Join-Path $RepoRoot "target"
+    $ReleaseDir = Join-Path $WorkDir "release"
+    $ShellExtDir = Join-Path $RepoRoot "extensions\shell-ext"
+}
 $ManifestSrc = Join-Path $ShellExtDir "AppxManifest.xml"
-$StagingDir = Join-Path $RepoRoot "target\sparse-msix-staging"
-$MsixPath = Join-Path $RepoRoot "target\Pylaios.ShellExt.msix"
-$CerPath = Join-Path $RepoRoot "target\Pylaios.ShellExt.cer"
+$StagingDir = Join-Path $WorkDir "sparse-msix-staging"
+$MsixPath = Join-Path $WorkDir "Pylaios.ShellExt.msix"
+$CerPath = Join-Path $WorkDir "Pylaios.ShellExt.cer"
 
 function Find-WindowsSdkTool {
     param([Parameter(Mandatory)][string]$ToolName)
@@ -104,6 +114,7 @@ foreach ($rel in $assetRelPaths) {
         throw "AppxManifest.xml 引用的资源文件缺失：$srcAsset"
     }
     foreach ($destRoot in @($StagingDir, $ReleaseDir)) {
+        if ($destRoot -eq $ShellExtDir) { continue }
         $dstAsset = Join-Path $destRoot $rel
         $dstDir = Split-Path -Parent $dstAsset
         if (-not (Test-Path $dstDir)) {

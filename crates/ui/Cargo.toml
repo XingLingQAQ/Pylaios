@@ -5,15 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-gpui-kit.workspace = true
+anyhow.workspace = true
 image.workspace = true
-smallvec.workspace = true
 infer.workspace = true
+pylaios-router = { path = "../router" }
+pylaios-executor = { path = "../executor" }
 pylaios-core = { path = "../core" }
 pylaios-discovery = { path = "../discovery" }
-pylaios-router = { path = "../router" }
-thiserror.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
+serde_json.workspace = true
 windows.workspace = true
+rfd = { version = "0.17", default-features = false }
+gpui-kit.workspace = true
+smallvec.workspace = true
+raw-window-handle = "0.6"
+jiff = "0.2.46"
+async-channel = "2.5"

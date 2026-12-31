@@ -16,6 +16,15 @@ pub enum ThemeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum MotionMode {
+    #[default]
+    On,
+    Off,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryMode {
     #[default]
     Fast,
@@ -250,7 +259,11 @@ impl RoutingRule {
 
     /// 该规则是否应触发对应扩展名的系统默认程序接管。
     pub fn is_ext_auto_takeover_eligible(&self) -> bool {
-        if !self.enabled || self.ext.is_empty() || self.has_extra_file_conditions() {
+        let has_extension = self.ext.iter().any(|e| {
+            let e = e.trim().trim_start_matches('.');
+            !e.is_empty() && !e.eq_ignore_ascii_case(crate::category::FOLDER_PSEUDO_EXT)
+        });
+        if !self.enabled || !has_extension || self.has_extra_file_conditions() {
             return false;
         }
         match self.action {
@@ -295,6 +308,8 @@ pub struct CustomScanDir {
 pub struct GeneralConfig {
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub motion: MotionMode,
     #[serde(default = "default_profile")]
     pub active_profile: String,
     #[serde(default)]
@@ -323,6 +338,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Light,
+            motion: MotionMode::default(),
             active_profile: default_profile(),
             memory_mode: MemoryMode::Fast,
             picker_layout: PickerLayout::List,
@@ -477,6 +493,8 @@ mod tests {
         assert!(block.is_ext_auto_takeover_eligible());
 
         // 无扩展名、带附加条件或禁用时均不应接管
+        assert!(!rule(&["", "folder"], RuleAction::Open).is_ext_auto_takeover_eligible());
+        assert!(rule(&["", "txt"], RuleAction::Open).is_ext_auto_takeover_eligible());
         open.ext.clear();
         assert!(!open.is_ext_auto_takeover_eligible());
         let mut conditional = rule(&["d"], RuleAction::FilterPicker);

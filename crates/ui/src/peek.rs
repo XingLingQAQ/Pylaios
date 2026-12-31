@@ -10,6 +10,7 @@ const DIR_ENTRY_SAMPLE_CAP: usize = 1000;
 /// Picker 轻量文件速览摘要（严格有界读取，毫秒级完成）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePeekInfo {
+    pub size_bytes: Option<u64>,
     pub kind_badge: String,
     pub meta_line: String,
     pub preview_text: String,
@@ -38,6 +39,7 @@ pub fn format_human_size(bytes: u64) -> String {
 pub fn build_file_peek(files: &[PathBuf]) -> FilePeekInfo {
     if files.is_empty() {
         return FilePeekInfo {
+            size_bytes: None,
             kind_badge: "无目标".to_string(),
             meta_line: "未传入任何文件或文件夹".to_string(),
             preview_text: String::new(),
@@ -46,6 +48,7 @@ pub fn build_file_peek(files: &[PathBuf]) -> FilePeekInfo {
 
     if files.len() > 1 {
         let mut total_bytes: u64 = 0;
+        let mut has_file = false;
         let mut dir_count = 0usize;
         let mut unreadable_count = 0usize;
         for f in files {
@@ -54,6 +57,7 @@ pub fn build_file_peek(files: &[PathBuf]) -> FilePeekInfo {
                     if meta.is_dir() {
                         dir_count += 1;
                     } else {
+                        has_file |= meta.is_file();
                         total_bytes = total_bytes.saturating_add(meta.len());
                     }
                 }
@@ -79,6 +83,7 @@ pub fn build_file_peek(files: &[PathBuf]) -> FilePeekInfo {
             String::new()
         };
         return FilePeekInfo {
+            size_bytes: has_file.then_some(total_bytes),
             kind_badge: format!("多选 ({} 项)", files.len()),
             meta_line: format!(
                 "文件总计 {} · 目录 {} 个{err_suffix}",
@@ -97,6 +102,7 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
         Ok(m) => m,
         Err(err) => {
             return FilePeekInfo {
+                size_bytes: None,
                 kind_badge: "不可读取".to_string(),
                 meta_line: path.display().to_string(),
                 preview_text: format!("读取目标元数据失败: {err}"),
@@ -109,6 +115,7 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
             Ok(rd) => rd,
             Err(err) => {
                 return FilePeekInfo {
+                    size_bytes: None,
                     kind_badge: "目录不可读".to_string(),
                     meta_line: path.display().to_string(),
                     preview_text: format!("无法读取目录内容: {err}"),
@@ -155,8 +162,11 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
             String::new()
         };
         return FilePeekInfo {
+            size_bytes: None,
             kind_badge: "文件夹".to_string(),
-            meta_line: format!("子目录 {sub_dir_cnt}{suffix} · 文件 {file_cnt}{suffix}{err_suffix}"),
+            meta_line: format!(
+                "子目录 {sub_dir_cnt}{suffix} · 文件 {file_cnt}{suffix}{err_suffix}"
+            ),
             preview_text: if sample_names.is_empty() && entry_errors == 0 {
                 "（空目录）".to_string()
             } else if sample_names.is_empty() {
@@ -173,6 +183,7 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
         Ok(f) => {
             if let Err(err) = f.take(PEEK_READ_CAP_BYTES).read_to_end(&mut buf) {
                 return FilePeekInfo {
+                    size_bytes: meta.is_file().then_some(meta.len()),
                     kind_badge: "读取受限".to_string(),
                     meta_line: size_label,
                     preview_text: format!("无法读取文件预览片段: {err}"),
@@ -181,6 +192,7 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
         }
         Err(err) => {
             return FilePeekInfo {
+                size_bytes: meta.is_file().then_some(meta.len()),
                 kind_badge: "读取受限".to_string(),
                 meta_line: size_label,
                 preview_text: format!("无法打开文件: {err}"),
@@ -190,6 +202,7 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
 
     if let Some(kind) = infer::get(&buf) {
         return FilePeekInfo {
+            size_bytes: meta.is_file().then_some(meta.len()),
             kind_badge: kind.extension().to_ascii_uppercase(),
             meta_line: format!("{size_label} · MIME: {}", kind.mime_type()),
             preview_text: format!(
@@ -204,13 +217,15 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
     // 无二进制 Magic 时判断是否包含 NUL 字节，区分纯文本与未知二进制
     if buf.contains(&0) {
         return FilePeekInfo {
+            size_bytes: meta.is_file().then_some(meta.len()),
             kind_badge: "二进制文件".to_string(),
             meta_line: format!("{size_label} · 含 NUL 字节"),
             preview_text: format!("二进制内容不展示纯文本预览\n路径: {}", path.display()),
         };
     }
 
-    let (text, encoding_label): (std::borrow::Cow<'_, str>, &str) = match std::str::from_utf8(&buf) {
+    let (text, encoding_label): (std::borrow::Cow<'_, str>, &str) = match std::str::from_utf8(&buf)
+    {
         Ok(valid) => (std::borrow::Cow::Borrowed(valid), "UTF-8 预览"),
         Err(err) if err.error_len().is_none() => {
             // 仅在 8 KiB 截断边界切分了多字节 UTF-8 字符，取截断前的有效 UTF-8 前缀
@@ -244,6 +259,7 @@ fn peek_single_path(path: &Path) -> FilePeekInfo {
         .unwrap_or_else(|| "纯文本".to_string());
 
     FilePeekInfo {
+        size_bytes: meta.is_file().then_some(meta.len()),
         kind_badge: ext,
         meta_line: format!("{size_label} · {encoding_label}"),
         preview_text: if preview_lines.is_empty() {
@@ -270,6 +286,12 @@ mod tests {
 
         let peek = build_file_peek(std::slice::from_ref(&file));
         assert_eq!(peek.kind_badge, ".rs 文本");
+        let len = file.metadata().unwrap().len();
+        assert_eq!(peek.size_bytes, Some(len));
+        let multiple =
+            build_file_peek(&[file.clone(), file.clone(), file.with_extension("missing")]);
+        assert_eq!(multiple.size_bytes, Some(2 * len));
+        assert!(multiple.meta_line.contains("1 项无法读取"));
         assert!(peek.preview_text.contains("hello pylaios"));
 
         let _ = fs::remove_file(&file);
@@ -282,7 +304,11 @@ mod tests {
             .unwrap()
             .as_nanos();
         let file = std::env::temp_dir().join(format!("pylaios_peek_{nanos}.bin"));
-        fs::write(&file, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]).unwrap();
+        fs::write(
+            &file,
+            [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
+        )
+        .unwrap();
 
         let peek = build_file_peek(std::slice::from_ref(&file));
         assert_eq!(peek.kind_badge, "PNG");

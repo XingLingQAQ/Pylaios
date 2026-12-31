@@ -8,11 +8,11 @@
 
 # Pylaios
 
-**A fast, native Windows 11 app picker and local intent router built with Rust and GPUI — zero UAC, pure HKCU integration, and instant pre-warmed popup launching.**
+**A fast, native Windows 11 app picker and local intent router built with Rust and GPUI — zero UAC, pure HKCU integration, and a pre-warmed picker.**
 
 [![Release](https://img.shields.io/github/v/release/XingLingQAQ/Pylaios?style=flat-square&color=111827)](https://github.com/XingLingQAQ/Pylaios/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64%20%26%20ARM64)-0078D4?style=flat-square)](https://github.com/XingLingQAQ/Pylaios/releases/latest)
-[![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20GPUI-DEA584?style=flat-square)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
 [Download Latest](https://github.com/XingLingQAQ/Pylaios/releases/latest) · [Key Features](#key-features) · [Screenshots](#screenshots) · [Download & Install](#download--install) · [CLI Reference](#command-line-reference) · [Architecture](#architecture) · [Build from Source](#build-from-source)
@@ -21,7 +21,7 @@
 
 ## Overview
 
-Pylaios replaces Windows' fragmented "Open with" flow with a single, GPU-accelerated native overlay and a declarative local routing engine. Written in pure Rust (Edition 2024) with **GPUI** and **gpui-kit**, a single `pylaios.exe` bundles the background daemon, pre-warmed popup picker, management console, native installer/uninstaller, and full CLI. Every system integration is scoped strictly to `HKCU` (current user) — no Administrator elevation required, and every change is cleanly reversible.
+Pylaios replaces Windows' fragmented “Open with” flow with a single picker and a declarative local routing engine. Rust (Edition 2024) handles routing, indexing and Windows integration; GPUI renders the console, picker and setup wizard. The UI ships inside `pylaios.exe` and needs no web server. Standard installations run per user (`HKCU`) without administrator elevation and are reversible.
 
 ## Key Features
 
@@ -33,12 +33,12 @@ Pylaios replaces Windows' fragmented "Open with" flow with a single, GPU-acceler
   - Pure `HKCU` COM takeover (`{e44e9428-bdbc-4987-a099-40dc8fd255e7}`) for system "Open with" and unknown extensions, with one-click fallback to native `OpenWith.exe`;
   - Classic Explorer context menu (files, folders, directory background) and optional Windows 11 top-level modern context menu (`IExplorerCommand` + Sparse MSIX);
   - Automatic `HKCU` extension association for unconditional file rules while preserving original file-type icons and restoring prior defaults/MRU on rule removal;
-  - Global hotkey (default `Alt+O`), system tray daemon, and login autostart.
-- **Native GPUI Installer, Verified Auto-Update & Portable Mode**: Single-binary self-contained setup wizard (`pylaios-vX.Y.Z-<arch>-setup.exe`) with install, in-place upgrade, silent `/S` deployment, Start Menu shortcut, and clean uninstallation; built-in Update Center checks GitHub Releases and verifies `SHA256SUMS.txt` before applying updates automatically. Place a `.portable` marker file next to `pylaios.exe` to store all config and SQLite data locally.
+  - Global hotkey (default `Alt+Shift+O`), system tray daemon, and login autostart.
+- **Desktop Setup Wizard, Verified Auto-Update & Portable Mode**: Single-binary self-contained setup wizard (`pylaios-vX.Y.Z-<arch>-setup.exe`) with install, in-place upgrade, silent `/S` deployment, Start Menu shortcut, and clean uninstallation; built-in Update Center checks GitHub Releases and verifies `SHA256SUMS.txt` before applying updates automatically. Place a `.portable` marker file next to `pylaios.exe` to store all config and SQLite data locally.
 
 ## Screenshots
 
-All screenshots are captured from a live **Pylaios v0.1.1** installation on Windows 11, using the real indexed application library, real routing rules, and the pre-warmed picker.
+Screenshots show the Pylaios desktop windows on Windows with isolated sample apps, rules and history.
 
 <p align="center">
   <img src="docs/screenshots/picker-list.png" alt="Pylaios picker — list layout, light theme" width="608">
@@ -60,27 +60,25 @@ All screenshots are captured from a live **Pylaios v0.1.1** installation on Wind
 <p align="center">
   <img src="docs/screenshots/console-apps.png" alt="Pylaios management console — Apps library" width="860">
 </p>
-<p align="center"><sub><b>Apps library</b> — one-click launch, app editing and multi-launch profiles, searchable categories, and live takeover status.</sub></p>
+<p align="center"><sub><b>Apps library</b> — search by name, Pinyin, path, or alias; launch apps and manage categories and profiles.</sub></p>
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/console-rules.png" alt="Pylaios management console — routing rules" width="420"><br><sub>Routing rules — declarative file & URL rules with priorities</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/console-rules.png" alt="Pylaios management console — routing rules" width="420"><br><sub>Routing rules — reorder file and URL rules and try a match before opening anything</sub></td>
     <td align="center" width="50%"><img src="docs/screenshots/console-history.png" alt="Pylaios management console — open history" width="420"><br><sub>Open history — re-launch recent apps or turn a record into a rule</sub></td>
   </tr>
   <tr>
     <td align="center" width="50%"><img src="docs/screenshots/console-settings.png" alt="Pylaios management console — integration & settings" width="420"><br><sub>Integration & settings — HKCU takeover, trust folders, themes, layouts</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/console-update.png" alt="Pylaios management console — software update" width="420"><br><sub>Software update — verified update check with proxy support</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/console-update.png" alt="Pylaios management console — software update" width="420"><br><sub>Software update — version, update checks, and automatic installation</sub></td>
   </tr>
 </table>
 
-## Footprint & Performance
+### Setup Wizard
 
-| Metric | Pylaios (Release, LTO) |
-| :--- | :---: |
-| Single executable size (`pylaios.exe`, all-in-one) | **~13.8 MB** |
-| Background daemon idle working set | **~1.1 MB** |
-| Pre-warmed `picker-host` idle working set | **~12.7 MB** |
-| Idle CPU usage | **0%** |
+<p align="center">
+  <img src="docs/screenshots/setup-install.png" alt="Pylaios Windows setup wizard" width="600">
+</p>
+<p align="center"><sub>Choose the install location, file associations, context menu, and startup options.</sub></p>
 
 ## Download & Install
 
@@ -88,24 +86,24 @@ Grab the latest release from [GitHub Releases](https://github.com/XingLingQAQ/Py
 
 | Package | Architecture | Description |
 | :--- | :---: | :--- |
-| `pylaios-vX.Y.Z-x64-setup.exe` | Windows x64 | Native zero-UAC GPUI installer (install / upgrade / uninstall, Start Menu shortcut, HKCU Uninstall entry) |
-| `pylaios-vX.Y.Z-arm64-setup.exe` | Windows ARM64 | Native zero-UAC GPUI installer for ARM64 Windows |
+| `pylaios-vX.Y.Z-x64-setup.exe` | Windows x64 | Native zero-UAC installer (install / upgrade / uninstall, Start Menu shortcut, HKCU Uninstall entry) |
+| `pylaios-vX.Y.Z-arm64-setup.exe` | Windows ARM64 | Native zero-UAC installer for ARM64 Windows |
 | `pylaios-vX.Y.Z-x64.exe` | Windows x64 | Single-file portable executable (add `.portable` next to it for portable data) |
 | `pylaios-vX.Y.Z-arm64.exe` | Windows ARM64 | Single-file portable executable for ARM64 Windows |
 | `pylaios-vX.Y.Z-x64-shell-ext.zip` | Windows x64 | Optional Windows 11 top-level modern context menu DLL & registration scripts |
 | `pylaios-vX.Y.Z-arm64-shell-ext.zip` | Windows ARM64 | Optional Windows 11 top-level modern context menu bundle for ARM64 |
 | `SHA256SUMS.txt` | All | SHA-256 checksums for release verification |
 
-> **System Requirements**: Windows 10 (2004 / Build 19041+) or Windows 11, x64 or ARM64. No WebView2, .NET, or external runtime required.
+> **System Requirements**: Windows 10 (2004 / Build 19041+) or Windows 11, x64 or ARM64.
 
 ### Silent Install / Uninstall
 
 ```powershell
 # Silent install to default directory (%LOCALAPPDATA%\Programs\Pylaios)
-.\pylaios-v0.1.1-x64-setup.exe /S
+.\pylaios-v0.2.0-x64-setup.exe /S
 
 # Custom directory without autostart
-.\pylaios-v0.1.1-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+.\pylaios-v0.2.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
 
 # Silent uninstall (preserves %APPDATA%\Pylaios unless --purge-data is passed)
 pylaios uninstall --silent
@@ -157,7 +155,7 @@ crates/
 ├── executor     # Launch plan builder, elevation, multi-file strategy, SHA-256 helper
 ├── ipc          # Named Pipe client/server protocol for daemon & pre-warmed picker-host
 ├── win-bridge   # HKCU COM OpenWith, ProgId/MRU takeover, autostart, Explorer selection, installer
-└── ui           # GPUI + gpui-kit console, pre-warmed popup picker (3 layouts) & native setup wizard
+└── ui           # GPUI console, pre-warmed popup picker (3 layouts) & native setup wizard
 bins/
 └── daemon       # Single all-in-one entry point (console, daemon, picker-host, setup, CLI)
 extensions/
@@ -166,7 +164,7 @@ extensions/
 
 ## Build from Source
 
-Requires the Rust toolchain (Edition 2024) on Windows with MSVC Build Tools.
+Requires Windows, the stable Rust toolchain and MSVC Build Tools.
 
 ```powershell
 git clone https://github.com/XingLingQAQ/Pylaios.git

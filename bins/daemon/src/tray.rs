@@ -84,11 +84,7 @@ fn trim_idle_working_set() {
 /// - 开启“自动更新”时静默下载并应用更新；
 /// - 关闭“自动更新”时弹出系统提示框询问用户是否立即更新。
 #[cfg(windows)]
-fn spawn_daemon_update_checker(
-    exe_path: PathBuf,
-    paths: StoragePaths,
-    stop_flag: Arc<AtomicBool>,
-) {
+fn spawn_daemon_update_checker(exe_path: PathBuf, paths: StoragePaths, stop_flag: Arc<AtomicBool>) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -322,7 +318,7 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
     let mut server = PipeServer::bind(&pipe_name).context("绑定守护进程 Named Pipe 失败")?;
     println!("Pylaios 守护进程已启动，监听管道：{}", server.pipe_name());
 
-    // 预热常驻隐藏选择器宿主（后台异步初始化 GPUI/Direct3D/图标缓存，实现双击文件 <20ms 秒弹）；
+    // 预热常驻隐藏选择器宿主（预先初始化 GPUI 窗口，首次唤起再读取应用库）；
     // LowMem 内存模式下跳过预热，改由需要时按需启动以节省常驻内存。
     if cfg.general.memory_mode == pylaios_core::MemoryMode::LowMem {
         println!("[Pylaios] 低内存模式：已跳过预热选择器宿主，将按需启动。");
@@ -399,8 +395,8 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
                 let result = (|| -> Result<String> {
                     let cfg = load_or_create_config(&paths_bg.config_file)?;
                     // 客户端显式传入的标志与当前物理修饰键（可在配置中自定义）取并集。
-                    let force_picker = force_picker
-                        || crate::is_combo_pressed(&cfg.modifiers.force_picker);
+                    let force_picker =
+                        force_picker || crate::is_combo_pressed(&cfg.modifiers.force_picker);
                     let elevate = elevate || crate::is_combo_pressed(&cfg.modifiers.elevate_uac);
                     match evaluate_and_dispatch(
                         &paths_bg,
@@ -547,9 +543,8 @@ pub fn run_daemon_with_tray(exe_path: &Path, paths: &StoragePaths) -> Result<()>
             break 'msg_loop;
         }
 
-        let wait_res = unsafe {
-            MsgWaitForMultipleObjects(Some(&[stop_event.0]), false, 500, QS_ALLINPUT)
-        };
+        let wait_res =
+            unsafe { MsgWaitForMultipleObjects(Some(&[stop_event.0]), false, 500, QS_ALLINPUT) };
         if wait_res == WAIT_OBJECT_0 {
             break 'msg_loop;
         }

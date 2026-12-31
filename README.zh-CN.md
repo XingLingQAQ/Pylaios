@@ -8,11 +8,11 @@
 
 # Pylaios
 
-**基于 Rust 与 GPUI 构建的 Windows 11 现代应用选择器与本地意图路由器 —— 零 UAC、纯 HKCU 集成、预热浮层瞬间弹出。**
+**基于 Rust 与 GPUI 构建的 Windows 11 现代应用选择器与本地意图路由器 —— 零 UAC、纯 HKCU 集成、预热选择器。**
 
 [![Release](https://img.shields.io/github/v/release/XingLingQAQ/Pylaios?style=flat-square&color=111827)](https://github.com/XingLingQAQ/Pylaios/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64%20%26%20ARM64)-0078D4?style=flat-square)](https://github.com/XingLingQAQ/Pylaios/releases/latest)
-[![Rust](https://img.shields.io/badge/Rust-2024%20%2B%20GPUI-DEA584?style=flat-square)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE)
 
 [下载最新版](https://github.com/XingLingQAQ/Pylaios/releases/latest) · [核心特性](#核心特性) · [界面实机截图](#界面实机截图) · [下载与安装](#下载与安装) · [命令行速查](#命令行速查) · [项目架构](#项目架构) · [从源码构建](#从源码构建)
@@ -21,7 +21,7 @@
 
 ## 简介
 
-Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单个 `pylaios.exe` 整合后台守护进程、常驻预热选择器弹窗、图形化管理后台、原生安装/卸载向导与完整 CLI。它用统一的 GPU 加速浮层与声明式本地路由引擎替代 Windows 零散的「打开方式」；全部系统集成均严格限定在当前用户（`HKCU`）范围，无需管理员权限，随时可无痕回滚。
+Pylaios 用 Rust（Edition 2024）处理本地路由、应用索引和 Windows 集成，用 GPUI 呈现管理后台、预热选择器和安装向导。界面资源随 `pylaios.exe` 一同分发，无需网页服务器。日常系统集成限定在当前用户（`HKCU`），无需管理员权限，可随时撤销。
 
 ## 核心特性
 
@@ -33,12 +33,12 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
   - 当前用户级 COM 覆盖（`{e44e9428-bdbc-4987-a099-40dc8fd255e7}`）接管系统「打开方式」与未知后缀，内置原生 `OpenWith.exe` 兜底；
   - 传统右键菜单（文件、文件夹、目录空白处）与可选 Windows 11 一级现代右键菜单扩展（`IExplorerCommand` + Sparse MSIX）；
   - 无附加条件文件规则自动接管对应扩展名，同时保留原文件类型图标并在规则变更/删除时自动恢复原默认程序与 MRU；
-  - 托盘常驻、可配置全局快捷键（默认 `Alt+O`）与开机自启。
-- **原生 GPUI 安装器、SHA-256 校验自动更新与便携模式**：单文件自托管安装向导（`pylaios-vX.Y.Z-<arch>-setup.exe`）集安装、原地升级、静默 `/S` 部署、开始菜单快捷方式与完整卸载还原于一体；内置更新中心支持启动自动检查 GitHub Releases 并在严格校验 `SHA256SUMS.txt` 后一键自动升级；在 `pylaios.exe` 同目录放置 `.portable` 文件即自动切换便携模式。
+  - 托盘常驻、可配置全局快捷键（默认 `Alt+Shift+O`）与开机自启。
+- **桌面安装向导、SHA-256 校验自动更新与便携模式**：单文件自托管安装向导（`pylaios-vX.Y.Z-<arch>-setup.exe`）集安装、原地升级、静默 `/S` 部署、开始菜单快捷方式与完整卸载还原于一体；内置更新中心支持启动自动检查 GitHub Releases 并在严格校验 `SHA256SUMS.txt` 后一键自动升级；在 `pylaios.exe` 同目录放置 `.portable` 文件即自动切换便携模式。
 
 ## 界面实机截图
 
-以下截图均采集自 Windows 11 上真实运行的 **Pylaios v0.1.1**，使用真实索引的应用库、真实路由规则与预热选择器。
+以下截图来自 Pylaios 在 Windows 上的桌面窗口，使用隔离的示例应用、规则和打开记录。
 
 <p align="center">
   <img src="docs/screenshots/picker-list.png" alt="Pylaios 选择器 — 列表布局浅色主题" width="608">
@@ -60,27 +60,25 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
 <p align="center">
   <img src="docs/screenshots/console-apps.png" alt="Pylaios 管理后台 — 应用库" width="860">
 </p>
-<p align="center"><sub><b>应用库</b> — 一键启动、编辑应用参数与多启动方案、分类筛选，以及实时查看接管状态。</sub></p>
+<p align="center"><sub><b>应用库</b> — 按名称、拼音、路径或别名查找应用，管理分类和多套启动方案。</sub></p>
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/console-rules.png" alt="Pylaios 管理后台 — 路由规则" width="420"><br><sub>路由规则 — 带优先级的声明式文件与网址规则</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/console-rules.png" alt="Pylaios 管理后台 — 路由规则" width="420"><br><sub>路由规则 — 调整文件与网址规则顺序，打开前可先试走</sub></td>
     <td align="center" width="50%"><img src="docs/screenshots/console-history.png" alt="Pylaios 管理后台 — 打开记录" width="420"><br><sub>打开记录 — 再次启动或直接将记录转为规则</sub></td>
   </tr>
   <tr>
     <td align="center" width="50%"><img src="docs/screenshots/console-settings.png" alt="Pylaios 管理后台 — 集成与设置" width="420"><br><sub>集成与设置 — HKCU 接管、信任目录、主题与选择器布局</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/console-update.png" alt="Pylaios 管理后台 — 软件更新" width="420"><br><sub>软件更新 — 支持代理的校验更新检查</sub></td>
+    <td align="center" width="50%"><img src="docs/screenshots/console-update.png" alt="Pylaios 管理后台 — 软件更新" width="420"><br><sub>软件更新 — 当前版本、检查更新与自动安装</sub></td>
   </tr>
 </table>
 
-## 体积与资源占用
+### 安装向导
 
-| 指标 | Pylaios（Release + LTO） |
-| :--- | :---: |
-| 单一可执行文件体积（`pylaios.exe` 全功能合一） | **约 13.8 MB** |
-| 后台守护进程空闲工作集 | **约 1.1 MB** |
-| 预热选择器宿主（`picker-host`）空闲工作集 | **约 12.7 MB** |
-| 空闲 CPU 占用 | **0%** |
+<p align="center">
+  <img src="docs/screenshots/setup-install.png" alt="Pylaios Windows 安装向导" width="600">
+</p>
+<p align="center"><sub>选择安装位置、文件关联、右键菜单和开机启动选项。</sub></p>
 
 ## 下载与安装
 
@@ -88,7 +86,7 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
 
 | 安装包 / 便携版 | 架构 | 说明 |
 | :--- | :---: | :--- |
-| `pylaios-vX.Y.Z-x64-setup.exe` | Windows x64 | 原生零 UAC GPUI 安装程序（安装 / 升级 / 卸载、开始菜单与系统卸载项） |
+| `pylaios-vX.Y.Z-x64-setup.exe` | Windows x64 | 原生零 UAC 安装程序（安装 / 升级 / 卸载、开始菜单与系统卸载项） |
 | `pylaios-vX.Y.Z-arm64-setup.exe` | Windows ARM64 | 适用于 ARM64 Windows 的原生安装程序 |
 | `pylaios-vX.Y.Z-x64.exe` | Windows x64 | 单文件便携版（同目录放置 `.portable` 即本地存储数据） |
 | `pylaios-vX.Y.Z-arm64.exe` | Windows ARM64 | 单文件 ARM64 便携版 |
@@ -96,16 +94,16 @@ Pylaios 使用纯 Rust（Edition 2024）与 **GPUI + gpui-kit** 编写，以单�
 | `pylaios-vX.Y.Z-arm64-shell-ext.zip` | Windows ARM64 | Windows 11 一级现代右键菜单扩展包（ARM64，可选） |
 | `SHA256SUMS.txt` | 全部 | 官方发布文件 SHA-256 校验清单 |
 
-> **系统要求**：Windows 10（2004 / Build 19041+）或 Windows 11，支持 x64 与 ARM64，无需 WebView2、.NET 或其他外部运行库。
+> **系统要求**：Windows 10（2004 / Build 19041+）或 Windows 11，支持 x64 与 ARM64。
 
 ### 静默安装与卸载
 
 ```powershell
 # 静默安装到默认目录（%LOCALAPPDATA%\Programs\Pylaios）
-.\pylaios-v0.1.1-x64-setup.exe /S
+.\pylaios-v0.2.0-x64-setup.exe /S
 
 # 自定义安装目录且关闭开机自启
-.\pylaios-v0.1.1-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
+.\pylaios-v0.2.0-x64-setup.exe --silent --dir "D:\Tools\Pylaios" --no-autostart
 
 # 静默卸载（默认保留 %APPDATA%\Pylaios 配置，追加 --purge-data 一并清理）
 pylaios uninstall --silent
@@ -157,7 +155,7 @@ crates/
 ├── executor     # 启动计划构造、提权启动、多文件策略与 SHA-256 计算
 ├── ipc          # 守护进程与预热 picker-host 之间的 Named Pipe 通信协议
 ├── win-bridge   # HKCU COM 打开方式接管、ProgId/MRU、自启、资源管理器选中与安装器原语
-└── ui           # GPUI + gpui-kit 管理后台、三布局预热选择器与原生安装/卸载向导
+└── ui           # GPUI 管理后台、三布局预热选择器与原生安装/卸载向导
 bins/
 └── daemon       # 全功能单一入口（console、daemon、picker-host、setup、CLI）
 extensions/
@@ -166,7 +164,7 @@ extensions/
 
 ## 从源码构建
 
-需要在 Windows 环境中安装 Rust 工具链（Edition 2024）与 MSVC Build Tools。
+Windows 源码构建需要 Rust 稳定版 和 MSVC Build Tools。
 
 ```powershell
 git clone https://github.com/XingLingQAQ/Pylaios.git

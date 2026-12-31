@@ -106,6 +106,11 @@ pub fn normalize_path_key_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
+/// Validate with the same regex engine and syntax as discovery, before persisting user edits.
+pub fn validate_ignore_patterns(patterns: &[String]) -> Result<(), ScanError> {
+    compile_ignore_regexes(patterns).map(|_| ())
+}
+
 fn compile_ignore_regexes(patterns: &[String]) -> Result<Vec<Regex>, ScanError> {
     patterns
         .iter()
@@ -460,34 +465,46 @@ fn is_nested_same_app(a: &AppEntry, b: &AppEntry) -> bool {
 /// - 保留更友好的显示名与图标，将被合并名称写入 `aliases`；
 /// - 均带实质性不同命令参数的快捷方式（如不同 PowerShell 脚本入口）仍保留独立条目。
 pub fn dedup_apps_by_exec_path(apps: Vec<AppEntry>) -> Vec<AppEntry> {
-    let mut buckets: HashMap<(Vec<u8>, Vec<String>), AppEntry> = HashMap::new();
+    let mut buckets = HashMap::with_capacity(apps.len());
     for mut app in apps {
-        let cleaned_args = strip_benign_shortcut_args(app.default_args.clone());
-        let path_key = normalize_path_key_bytes(&app.exec_path);
-        let key = (path_key, cleaned_args.clone());
-        if app.default_args.len() != cleaned_args.len() {
-            app.default_args = cleaned_args;
+        app.default_args.retain(|arg| !is_benign_shortcut_arg(arg));
+        let key = (
+            normalize_path_key_bytes(&app.exec_path),
+            app.default_args.clone(),
+        );
+        if let Some(existing) = buckets.remove(&key) {
+            app = merge_app_entries(existing, app);
         }
-        match buckets.remove(&key) {
-            Some(existing) => {
-                buckets.insert(key, merge_app_entries(existing, app));
-            }
-            None => {
-                buckets.insert(key, app);
-            }
-        }
+        buckets.insert(key, app);
     }
 
-    // 第二轮：合并同一应用安装目录内嵌套子目录的同名主程序（优先保留 StartMenu 顶层入口与图标）
-    let mut deduped: Vec<AppEntry> = Vec::with_capacity(buckets.len());
-    for app in buckets.into_values() {
-        if let Some(pos) = deduped.iter().position(|existing| is_nested_same_app(existing, &app)) {
-            let existing = deduped.swap_remove(pos);
-            deduped.push(merge_app_entries(existing, app));
-        } else {
+    // Only equal filenames and argument lists can be launcher/kernel pairs.
+    // Reuse the first pass's argument key rather than cloning it again.
+    let mut by_name: HashMap<(String, Vec<String>), Vec<AppEntry>> = HashMap::new();
+    let mut deduped = Vec::with_capacity(buckets.len());
+    for ((_, args), app) in buckets {
+        let Some(name) = app.exec_path.file_name().and_then(|n| n.to_str()) else {
             deduped.push(app);
+            continue;
+        };
+        if app.source == AppSourceKind::Manual {
+            deduped.push(app);
+            continue;
+        }
+        let group = by_name
+            .entry((name.to_ascii_lowercase(), args))
+            .or_default();
+        if let Some(pos) = group
+            .iter()
+            .position(|other| is_nested_same_app(other, &app))
+        {
+            let existing = group.swap_remove(pos);
+            group.push(merge_app_entries(existing, app));
+        } else {
+            group.push(app);
         }
     }
+    deduped.extend(by_name.into_values().flatten());
     deduped
 }
 
@@ -545,7 +562,9 @@ impl AppSource for PathEnvSource {
                         continue;
                     }
                 };
-                let Some((path, args)) = auto_target(entry.path(), &self.ignore) else { continue };
+                let Some((path, args)) = auto_target(entry.path(), &self.ignore) else {
+                    continue;
+                };
                 match check_target_file(&path) {
                     TargetCheck::ValidFile => {}
                     TargetCheck::MissingOrNotFile => continue,
@@ -683,8 +702,12 @@ fn walk_custom_dir(
             }
             continue;
         }
-        if !meta.is_file() { continue; }
-        let Some((path, args)) = auto_target(path, ignore) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some((path, args)) = auto_target(path, ignore) else {
+            continue;
+        };
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1103,9 +1126,9 @@ fn resolve_lnk_batch(
     let mut complete = true;
 
     for lnk in lnk_files {
-        let Ok(shell_link) = (unsafe {
-            CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
-        }) else {
+        let Ok(shell_link) =
+            (unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) })
+        else {
             continue;
         };
         let Ok(persist) = shell_link.cast::<IPersistFile>() else {
@@ -1129,11 +1152,18 @@ fn resolve_lnk_batch(
             ShellLinkQuery::Value(units) => units,
             ShellLinkQuery::Empty => continue,
             ShellLinkQuery::Failed(hr) => {
-                warn!("读取快捷方式目标路径失败，已跳过 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
+                warn!(
+                    "读取快捷方式目标路径失败，已跳过 ({}, HRESULT=0x{:08x})",
+                    lnk.display(),
+                    hr.0 as u32
+                );
                 continue;
             }
             ShellLinkQuery::Truncated => {
-                warn!("快捷方式目标路径超过 32768 字符上限，已跳过: {}", lnk.display());
+                warn!(
+                    "快捷方式目标路径超过 32768 字符上限，已跳过: {}",
+                    lnk.display()
+                );
                 continue;
             }
         };
@@ -1144,7 +1174,9 @@ fn resolve_lnk_batch(
             target_units
         };
         let target = PathBuf::from(OsString::from_wide(&target_units));
-        let Some((target, mut shim_args)) = auto_target(target, ignore) else { continue };
+        let Some((target, mut shim_args)) = auto_target(target, ignore) else {
+            continue;
+        };
         match check_target_file(&target) {
             TargetCheck::ValidFile => {}
             TargetCheck::MissingOrNotFile => continue,
@@ -1171,13 +1203,20 @@ fn resolve_lnk_batch(
                     }
                 },
                 Err(_) => {
-                    warn!("快捷方式参数包含非有效 UTF-16 字符，已跳过: {}", lnk.display());
+                    warn!(
+                        "快捷方式参数包含非有效 UTF-16 字符，已跳过: {}",
+                        lnk.display()
+                    );
                     continue;
                 }
             },
             ShellLinkQuery::Empty => Vec::new(),
             ShellLinkQuery::Failed(hr) => {
-                warn!("读取快捷方式参数失败，已忽略 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
+                warn!(
+                    "读取快捷方式参数失败，已忽略 ({}, HRESULT=0x{:08x})",
+                    lnk.display(),
+                    hr.0 as u32
+                );
                 Vec::new()
             }
             ShellLinkQuery::Truncated => {
@@ -1196,11 +1235,18 @@ fn resolve_lnk_batch(
             ShellLinkQuery::Value(units) => Some(PathBuf::from(OsString::from_wide(&units))),
             ShellLinkQuery::Empty => target.parent().map(Path::to_path_buf),
             ShellLinkQuery::Failed(hr) => {
-                warn!("读取快捷方式工作目录失败，回退目标父目录 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
+                warn!(
+                    "读取快捷方式工作目录失败，回退目标父目录 ({}, HRESULT=0x{:08x})",
+                    lnk.display(),
+                    hr.0 as u32
+                );
                 target.parent().map(Path::to_path_buf)
             }
             ShellLinkQuery::Truncated => {
-                warn!("快捷方式工作目录超过 32768 字符上限，回退目标父目录: {}", lnk.display());
+                warn!(
+                    "快捷方式工作目录超过 32768 字符上限，回退目标父目录: {}",
+                    lnk.display()
+                );
                 target.parent().map(Path::to_path_buf)
             }
         };
@@ -1217,17 +1263,27 @@ fn resolve_lnk_batch(
             ShellLinkQuery::Value(units) => match String::from_utf16(&units) {
                 Ok(raw) => Some(format!("{raw},{icon_idx}")),
                 Err(_) => {
-                    warn!("快捷方式图标路径包含非有效 UTF-16 字符，已忽略: {}", lnk.display());
+                    warn!(
+                        "快捷方式图标路径包含非有效 UTF-16 字符，已忽略: {}",
+                        lnk.display()
+                    );
                     None
                 }
             },
             ShellLinkQuery::Empty => None,
             ShellLinkQuery::Failed(hr) => {
-                warn!("读取快捷方式图标路径失败，已忽略 ({}, HRESULT=0x{:08x})", lnk.display(), hr.0 as u32);
+                warn!(
+                    "读取快捷方式图标路径失败，已忽略 ({}, HRESULT=0x{:08x})",
+                    lnk.display(),
+                    hr.0 as u32
+                );
                 None
             }
             ShellLinkQuery::Truncated => {
-                warn!("快捷方式图标路径超过 32768 字符上限，已忽略: {}", lnk.display());
+                warn!(
+                    "快捷方式图标路径超过 32768 字符上限，已忽略: {}",
+                    lnk.display()
+                );
                 None
             }
         };
@@ -1378,7 +1434,10 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
                 continue;
             }
             if open_sub != ERROR_SUCCESS {
-                warn!("打开注册表子键 {hive_name}\\{sub_name} 失败 (code={})", open_sub.0);
+                warn!(
+                    "打开注册表子键 {hive_name}\\{sub_name} 失败 (code={})",
+                    open_sub.0
+                );
                 complete = false;
                 continue;
             }
@@ -1402,7 +1461,10 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
                 continue;
             }
             if size_res != ERROR_SUCCESS {
-                warn!("读取注册表默认值长度失败 ({hive_name}\\{sub_name}, code={})", size_res.0);
+                warn!(
+                    "读取注册表默认值长度失败 ({hive_name}\\{sub_name}, code={})",
+                    size_res.0
+                );
                 complete = false;
                 unsafe {
                     let _ = RegCloseKey(app_key);
@@ -1416,7 +1478,7 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
                 continue;
             }
             if (val_type != REG_SZ && val_type != REG_EXPAND_SZ)
-                || val_bytes % 2 != 0
+                || !val_bytes.is_multiple_of(2)
                 || val_bytes > MAX_REG_VALUE_BYTES
             {
                 warn!(
@@ -1447,11 +1509,15 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
                 let _ = RegCloseKey(app_key);
             }
             if q_res != ERROR_SUCCESS {
-                warn!("读取注册表默认值失败 ({hive_name}\\{sub_name}, code={})", q_res.0);
+                warn!(
+                    "读取注册表默认值失败 ({hive_name}\\{sub_name}, code={})",
+                    q_res.0
+                );
                 complete = false;
                 continue;
             }
-            if (read_type != REG_SZ && read_type != REG_EXPAND_SZ) || read_bytes % 2 != 0 {
+            if (read_type != REG_SZ && read_type != REG_EXPAND_SZ) || !read_bytes.is_multiple_of(2)
+            {
                 warn!(
                     "注册表读取结果类型或对齐异常 ({hive_name}\\{sub_name}, type={}, bytes={read_bytes})",
                     read_type.0
@@ -1478,7 +1544,9 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
                 continue;
             }
             let exec_path = PathBuf::from(OsString::from_wide(cleaned_units));
-            let Some((exec_path, args)) = auto_target(exec_path, ignore) else { continue };
+            let Some((exec_path, args)) = auto_target(exec_path, ignore) else {
+                continue;
+            };
             match check_target_file(&exec_path) {
                 TargetCheck::ValidFile => {}
                 TargetCheck::MissingOrNotFile => continue,
@@ -1520,7 +1588,8 @@ fn scan_registry_app_paths(ignore: &[Regex], now: i64) -> Result<SourceScanResul
 
 #[cfg(windows)]
 fn trim_wide_quotes_and_ws(mut units: &[u16]) -> &[u16] {
-    let is_ws = |u: u16| u == b' ' as u16 || u == b'\t' as u16 || u == b'\r' as u16 || u == b'\n' as u16;
+    let is_ws =
+        |u: u16| u == b' ' as u16 || u == b'\t' as u16 || u == b'\r' as u16 || u == b'\n' as u16;
     while let Some(&first) = units.first() {
         if is_ws(first) {
             units = &units[1..];
@@ -1601,10 +1670,42 @@ mod tests {
     }
 
     #[test]
+    fn settings_use_scanner_regex_syntax() {
+        assert!(validate_ignore_patterns(&[r"(?i)^Tool [0-9]{1,3}\.exe$".into()]).is_ok());
+        assert!(validate_ignore_patterns(&["[".into()]).is_err());
+    }
+
+    #[test]
     fn compute_app_id_uses_full_sha256_hex() {
         let id = compute_app_id(Path::new(r"C:\Apps\Zed.exe"), &[]);
         assert!(id.starts_with("app:"));
         assert_eq!(id.len(), 4 + 64);
+    }
+
+    #[test]
+    fn nested_dedup_preserves_distinct_launchers_and_manual_entries() {
+        let entry = |path: &str, source, args| {
+            build_entry(path.to_owned(), path.into(), source, args, None, None, 1)
+        };
+        let items = dedup_apps_by_exec_path(vec![
+            entry(r"C:\Suite\Tool.exe", AppSourceKind::StartMenu, vec![]),
+            entry(r"C:\Suite\app\TOOL.exe", AppSourceKind::Registry, vec![]),
+            entry(r"C:\Suite\bin\tool.exe", AppSourceKind::Manual, vec![]),
+            entry(
+                r"C:\Suite\app\tool.exe",
+                AppSourceKind::Registry,
+                vec!["--work".into()],
+            ),
+            entry(r"C:\Other\tool.exe", AppSourceKind::Registry, vec![]),
+        ]);
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().any(|a| a.source == AppSourceKind::Manual));
+        assert!(items.iter().any(|a| a.default_args == ["--work"]));
+        assert!(
+            items
+                .iter()
+                .any(|a| a.source == AppSourceKind::StartMenu && a.aliases.len() == 1)
+        );
     }
 
     #[test]
@@ -1631,7 +1732,12 @@ mod tests {
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0].name, "Google Chrome");
         assert!(deduped[0].default_args.is_empty());
-        assert!(deduped[0].aliases.iter().any(|a| a.eq_ignore_ascii_case("chrome")));
+        assert!(
+            deduped[0]
+                .aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("chrome"))
+        );
     }
 
     #[test]

@@ -1,31 +1,17 @@
-pub mod console;
 pub mod peek;
-pub mod picker;
-pub mod setup;
-pub mod theme;
+mod setup;
+mod window;
 
-pub use console::{
-    ConsoleActions, ConsoleBgEvent, ConsoleInit, EditAppInput, NewAppInput, UpdateAppOutcome,
-    UpdateCheckUiInfo, run_console_window, run_console_window_deferred,
-};
 pub use peek::{FilePeekInfo, build_file_peek, format_human_size};
-pub use picker::{
-    PickerActions, PickerBgEvent, PickerHostCommand, PickerInit, run_picker_host_window,
-    run_picker_window, run_picker_window_deferred,
-};
-pub use setup::{
-    SetupActions, SetupInit, SetupMode, SetupOptions, SetupProgressEvent, run_setup_window,
-};
-pub use theme::{
-    apply_pylaios_theme, cached_icons_to_images, format_sha256_short, format_unix_relative,
-    load_brand_icon, rgba_to_render_image,
-};
-
 use pylaios_core::PylaiosConfig;
 use pylaios_router::{
     EnrichOptions, ModifierState, enrich_request, evaluate_rules, format_decision_summary,
 };
+pub use setup::{
+    SetupActions, SetupInit, SetupMode, SetupOptions, SetupProgressEvent, run_setup_window,
+};
 use std::path::PathBuf;
+pub use window::{Context, Desktop, HostEvent, View, run_window};
 
 /// 为应用生成 1~2 字符的极简首字母徽标（图标缺失时降级展示）。
 pub fn build_monogram(name: &str) -> String {

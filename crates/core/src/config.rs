@@ -1,7 +1,7 @@
 use crate::category::{CategoryChange, custom_paths, parse_category};
 use crate::model::{
-    DiscoveryConfig, LaunchProfile, MemoryMode, ModifierConfig, MultiFileStrategy, PickerLayout,
-    PylaiosConfig, RoutingRule, RuleAction, ThemeMode, UrlRule, WindowPosition,
+    DiscoveryConfig, LaunchProfile, MemoryMode, ModifierConfig, MotionMode, MultiFileStrategy,
+    PickerLayout, PylaiosConfig, RoutingRule, RuleAction, ThemeMode, UrlRule, WindowPosition,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -248,6 +248,7 @@ pub fn load_or_create_config(path: &Path) -> Result<PylaiosConfig, ConfigError> 
 #[derive(Debug, Default, Clone)]
 pub struct GeneralSettingsPatch<'a> {
     pub theme: Option<ThemeMode>,
+    pub motion: Option<MotionMode>,
     pub picker_layout: Option<PickerLayout>,
     pub window_position: Option<WindowPosition>,
     pub memory_mode: Option<MemoryMode>,
@@ -319,6 +320,13 @@ pub fn patch_general_settings_ext(
             ThemeMode::System => "system",
         };
         general["theme"] = value(s);
+    }
+    if let Some(mode) = patch.motion {
+        general["motion"] = value(match mode {
+            MotionMode::System => "system",
+            MotionMode::On => "on",
+            MotionMode::Off => "off",
+        });
     }
     if let Some(layout) = patch.picker_layout {
         let s = match layout {
@@ -436,15 +444,13 @@ fn routing_rule_to_table(rule: &RoutingRule) -> Table {
         tbl["when_profile"] = value(toml_string_array(&rule.when_profile));
     }
     if !rule.ext.is_empty() {
-        let normalized: Vec<String> = rule
-            .ext
-            .iter()
-            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect();
-        if !normalized.is_empty() {
-            tbl["ext"] = value(toml_string_array(&normalized));
+        // [""] is an explicit extensionless match; [] means any extension.
+        // The generic tag serializer drops empty strings and would broaden this rule.
+        let mut extensions = Array::new();
+        for ext in &rule.ext {
+            extensions.push(ext.trim().trim_start_matches('.').to_ascii_lowercase());
         }
+        tbl["ext"] = value(extensions);
     }
     if !rule.dir_paths.is_empty() {
         let normalized_dirs: Vec<String> = rule
@@ -525,11 +531,11 @@ pub fn append_routing_rule(path: &Path, rule: &RoutingRule) -> Result<(), Config
     if !doc.contains_key("rules") || doc["rules"].as_array().is_some_and(Array::is_empty) {
         doc["rules"] = Item::ArrayOfTables(ArrayOfTables::new());
     }
-    let rules_aot = doc["rules"]
-        .as_array_of_tables_mut()
-        .ok_or_else(|| {
-            ConfigError::InvalidRule("配置文件中的 `rules` 节点不是 TOML 数组表（[[rules]]）".to_string())
-        })?;
+    let rules_aot = doc["rules"].as_array_of_tables_mut().ok_or_else(|| {
+        ConfigError::InvalidRule(
+            "配置文件中的 `rules` 节点不是 TOML 数组表（[[rules]]）".to_string(),
+        )
+    })?;
     rules_aot.push(routing_rule_to_table(rule));
 
     let rendered = doc.to_string();
@@ -614,7 +620,10 @@ pub fn move_routing_rule(path: &Path, from: usize, to: usize) -> Result<(), Conf
     let rules_aot = doc
         .get_mut("rules")
         .and_then(Item::as_array_of_tables_mut)
-        .ok_or(ConfigError::RuleIndexOutOfBounds { index: from, len: 0 })?;
+        .ok_or(ConfigError::RuleIndexOutOfBounds {
+            index: from,
+            len: 0,
+        })?;
     let len = rules_aot.len();
     if from >= len {
         return Err(ConfigError::RuleIndexOutOfBounds { index: from, len });
@@ -655,13 +664,13 @@ pub fn duplicate_routing_rule(path: &Path, index: usize) -> Result<(), ConfigErr
     let mut doc = load_doc_for_edit(path)?;
     let cfg: PylaiosConfig = toml::from_str(&doc.to_string())?;
     let copied_name = cfg
-            .rules
-            .get(index)
-            .map(|r| format!("{} (副本)", r.name))
-            .ok_or(ConfigError::RuleIndexOutOfBounds {
-                index,
-                len: cfg.rules.len(),
-            })?;
+        .rules
+        .get(index)
+        .map(|r| format!("{} (副本)", r.name))
+        .ok_or(ConfigError::RuleIndexOutOfBounds {
+            index,
+            len: cfg.rules.len(),
+        })?;
 
     let rules_aot = doc
         .get_mut("rules")
@@ -793,6 +802,128 @@ pub fn delete_url_rule(path: &Path, index: usize) -> Result<(), ConfigError> {
     atomic_write(path, &rendered)
 }
 
+/// Reconcile a complete rule list against the snapshot that was edited. Indices refer
+/// to that snapshot, not names (which are not unique). Untouched tables keep their TOML.
+pub fn replace_file_rules(
+    path: &Path,
+    expected: &[RoutingRule],
+    next: Vec<(Option<usize>, RoutingRule)>,
+) -> Result<(), ConfigError> {
+    replace_rule_tables(
+        path,
+        ("rules", |cfg| cfg.rules),
+        expected,
+        next,
+        validate_routing_rule,
+        routing_rule_to_table,
+        |r| &mut r.enabled,
+    )
+}
+
+pub fn replace_url_rules(
+    path: &Path,
+    expected: &[UrlRule],
+    next: Vec<(Option<usize>, UrlRule)>,
+) -> Result<(), ConfigError> {
+    replace_rule_tables(
+        path,
+        ("url_rules", |cfg| cfg.url_rules),
+        expected,
+        next,
+        validate_url_rule,
+        url_rule_to_table,
+        |r| &mut r.enabled,
+    )
+}
+
+fn replace_rule_tables<R: Clone + PartialEq>(
+    path: &Path,
+    (key, current_rules): (&str, impl FnOnce(PylaiosConfig) -> Vec<R>),
+    expected: &[R],
+    next: Vec<(Option<usize>, R)>,
+    validate: impl Fn(&R) -> Result<(), ConfigError>,
+    render: impl Fn(&R) -> Table,
+    enabled: impl Fn(&mut R) -> &mut bool,
+) -> Result<(), ConfigError> {
+    let _lock = acquire_config_lock(path)?;
+    let mut doc = load_doc_for_edit(path)?;
+    let current = current_rules(toml::from_str(&doc.to_string())?);
+    if current != expected {
+        return Err(ConfigError::InvalidRule(
+            "规则已被其他窗口修改，已重新读取，请重试".into(),
+        ));
+    }
+    let tables: Vec<Table> = doc
+        .get(key)
+        .and_then(Item::as_array_of_tables)
+        .map(|a| a.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut positions: Vec<_> = tables.iter().filter_map(Table::position).collect();
+    positions.sort_unstable();
+    let end = positions
+        .last()
+        .copied()
+        .unwrap_or_else(|| doc.as_table().position().unwrap_or(0))
+        + 1;
+    let mut aot = ArrayOfTables::new();
+    let mut used = std::collections::HashSet::new();
+    for (i, (old, mut rule)) in next.into_iter().enumerate() {
+        let mut table = if let Some(index) = old {
+            if !used.insert(index) || index >= tables.len() || index >= current.len() {
+                return Err(ConfigError::InvalidRule("无效的规则顺序".into()));
+            }
+            let mut previous = current[index].clone();
+            *enabled(&mut previous) = *enabled(&mut rule);
+            let mut table = tables[index].clone();
+            if previous != rule {
+                validate(&rule)?;
+                let before = render(&current[index]);
+                let after = render(&rule);
+                for (key, _) in before.iter() {
+                    if !after.contains_key(key) {
+                        table.remove(key);
+                    }
+                }
+                for (key, item) in after.iter() {
+                    if before
+                        .get(key)
+                        .is_none_or(|old| old.to_string() != item.to_string())
+                    {
+                        replace_rule_field(&mut table, key, item.clone());
+                    }
+                }
+            } else if current[index] != rule {
+                replace_rule_field(&mut table, "enabled", value(*enabled(&mut rule)));
+            }
+            table
+        } else {
+            validate(&rule)?;
+            render(&rule)
+        };
+        table.set_position(positions.get(i).copied().unwrap_or(end + i));
+        aot.push(table);
+    }
+    if aot.is_empty() {
+        doc.remove(key);
+    } else {
+        doc[key] = Item::ArrayOfTables(aot);
+    }
+    let output = doc.to_string();
+    let _: PylaiosConfig = toml::from_str(&output)?;
+    atomic_write(path, &output)
+}
+
+fn replace_rule_field(table: &mut Table, key: &str, mut item: Item) {
+    if let Some(old) = table.get_mut(key) {
+        if let (Some(b), Some(a)) = (old.as_value(), item.as_value_mut()) {
+            *a.decor_mut() = b.decor().clone();
+        }
+        *old = item;
+    } else {
+        table.insert(key, item);
+    }
+}
+
 pub fn save_launch_profile(
     path: &Path,
     key: &str,
@@ -820,7 +951,12 @@ pub fn save_launch_profile(
     tbl["app_id"] = value(profile.app_id.trim());
     tbl["label"] = value(profile.label.trim());
     if !profile.args.is_empty() {
-        tbl["args"] = value(toml_string_array(&profile.args));
+        // Profile arguments are argv, not tags. Even an empty token is significant.
+        let mut args = Array::new();
+        for arg in &profile.args {
+            args.push(arg.as_str());
+        }
+        tbl["args"] = value(args);
     }
     if let Some(cwd) = profile.cwd.as_deref().map(str::trim)
         && !cwd.is_empty()
@@ -964,6 +1100,10 @@ pub fn save_discovery_config(path: &Path, discovery: &DiscoveryConfig) -> Result
 
 /// 原地更新 `[modifiers]` 节点，保留该节注释并清理已废弃的 `secondary_edit` 键。
 pub fn save_modifiers_config(path: &Path, modifiers: &ModifierConfig) -> Result<(), ConfigError> {
+    crate::validate_modifier_combo(&modifiers.force_picker)
+        .map_err(|msg| ConfigError::InvalidRule(format!("强制弹选择器修饰键：{msg}")))?;
+    crate::validate_modifier_combo(&modifiers.elevate_uac)
+        .map_err(|msg| ConfigError::InvalidRule(format!("管理员提权修饰键：{msg}")))?;
     let _lock = acquire_config_lock(path)?;
     let mut doc = load_doc_for_edit(path)?;
     if !doc.contains_key("modifiers") {
@@ -1040,16 +1180,14 @@ pub fn save_shortcut_settings(
 }
 
 /// 将规则、网址规则与启动方案中对 `old_id` 的应用引用原地改写为 `new_id`，保留文件注释。
-pub fn rename_app_references(
-    path: &Path,
-    old_id: &str,
-    new_id: &str,
-) -> Result<(), ConfigError> {
+pub fn rename_app_references(path: &Path, old_id: &str, new_id: &str) -> Result<(), ConfigError> {
     if old_id == new_id {
         return Ok(());
     }
     let _lock = acquire_config_lock(path)?;
     let mut doc = load_doc_for_edit(path)?;
+    let legacy = format!("app:{old_id}");
+    let matches = |s: &str| s.trim() == old_id || s.trim() == legacy;
     for section in ["rules", "url_rules"] {
         let Some(item) = doc.get_mut(section) else {
             continue;
@@ -1058,12 +1196,20 @@ pub fn rename_app_references(
             continue;
         };
         for table in tables.iter_mut() {
-            if table.get("target").and_then(Item::as_str) == Some(old_id) {
-                table["target"] = value(new_id);
+            if table
+                .get("target")
+                .and_then(Item::as_str)
+                .is_some_and(matches)
+            {
+                replace_rule_field(table, "target", value(new_id));
             }
             if let Some(candidates) = table.get_mut("candidates").and_then(Item::as_array_mut) {
                 for i in 0..candidates.len() {
-                    if candidates.get(i).and_then(|v| v.as_str()) == Some(old_id) {
+                    if candidates
+                        .get(i)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(matches)
+                    {
                         candidates.replace(i, new_id.to_string());
                     }
                 }
@@ -1073,9 +1219,12 @@ pub fn rename_app_references(
     if let Some(profiles) = doc.get_mut("profiles").and_then(Item::as_table_mut) {
         for (_, item) in profiles.iter_mut() {
             if let Some(profile) = item.as_table_mut()
-                && profile.get("app_id").and_then(Item::as_str) == Some(old_id)
+                && profile
+                    .get("app_id")
+                    .and_then(Item::as_str)
+                    .is_some_and(matches)
             {
-                profile["app_id"] = value(new_id);
+                replace_rule_field(profile, "app_id", value(new_id));
             }
         }
     }
@@ -1158,6 +1307,39 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn motion_defaults_to_on_and_explicit_modes_are_preserved() {
+        let dir = unique_temp_dir("motion");
+        let path = dir.join("config.toml");
+        assert_eq!(
+            load_or_create_config(&path).unwrap().general.motion,
+            MotionMode::On
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("motion = \"on\"")
+        );
+        fs::write(&path, "[general]\ntheme = 'dark' # keep\n").unwrap();
+        assert_eq!(
+            load_or_create_config(&path).unwrap().general.motion,
+            MotionMode::On
+        );
+        for mode in [MotionMode::On, MotionMode::Off, MotionMode::System] {
+            patch_general_settings_ext(
+                &path,
+                &GeneralSettingsPatch {
+                    motion: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let g = load_or_create_config(&path).unwrap().general;
+            assert_eq!((g.theme, g.motion), (ThemeMode::Dark, mode));
+            assert!(fs::read_to_string(&path).unwrap().contains("# keep"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn patch_general_preserves_user_comments() {
         let dir = unique_temp_dir("toml_comments");
@@ -1287,6 +1469,80 @@ mod tests {
     }
 
     #[test]
+    fn extensionless_rule_survives_create_and_edit() {
+        let dir = unique_temp_dir("extensionless_rule");
+        let path = dir.join("config.toml");
+        let mut rule: RoutingRule = toml::from_str(
+            "name='bare'
+ext=['']
+action='open'
+target='app:test'",
+        )
+        .unwrap();
+        replace_file_rules(&path, &[], vec![(None, rule.clone())]).unwrap();
+        let saved = load_or_create_config(&path).unwrap().rules;
+        assert_eq!(saved[0].ext, [""]);
+        rule.ext.push(".TXT".into());
+        replace_file_rules(&path, &saved, vec![(Some(0), rule)]).unwrap();
+        assert_eq!(
+            load_or_create_config(&path).unwrap().rules[0].ext,
+            ["", "txt"]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replace_file_rules_preserves_toml_and_rejects_stale_edits() {
+        let dir = unique_temp_dir("replace_file_rules");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            r#"# user config
+[general]
+theme = "dark"
+
+# first rule
+[[rules]]
+name = 'first' # name note
+ext = ["txt"] # ext note
+min_size = '10 KB'
+action = "open"
+target = "app:first"
+x_custom = "retain"
+
+# second rule
+[[rules]]
+name = 'second'
+ext = ["log"]
+action = "open"
+target = "app:second"
+"#,
+        )
+        .unwrap();
+        let before = load_or_create_config(&path).unwrap().rules;
+        let mut first = before[0].clone();
+        first.name = "renamed".into();
+        first.min_size = None;
+        replace_file_rules(
+            &path,
+            &before,
+            vec![(Some(1), before[1].clone()), (Some(0), first.clone())],
+        )
+        .unwrap();
+        let cfg = load_or_create_config(&path).unwrap();
+        assert_eq!(cfg.rules, vec![before[1].clone(), first]);
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.find("# second rule").unwrap() < content.find("# first rule").unwrap());
+        assert!(content.contains("name = \"renamed\" # name note"));
+        assert!(content.contains("ext = [\"txt\"] # ext note"));
+        assert!(content.contains("x_custom = \"retain\""));
+        assert!(content.contains("theme = \"dark\""));
+        assert!(replace_file_rules(&path, &before, vec![]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn launch_profile_with_non_bare_key_roundtrips() {
         let dir = unique_temp_dir("profile_key");
         let cfg_path = dir.join("config.toml");
@@ -1294,9 +1550,14 @@ mod tests {
         let profile = LaunchProfile {
             app_id: "app:abcdef123456".into(),
             label: "中文方案".into(),
-            args: vec!["--flag".into(), "{path}".into()],
+            args: vec![
+                "--flag".into(),
+                "".into(),
+                "  spaced  ".into(),
+                "{path}".into(),
+            ],
             cwd: None,
-            env: std::collections::BTreeMap::new(),
+            env: std::collections::BTreeMap::from([("TEST_VAR".into(), "one, two=3".into())]),
             elevate: false,
             multi_file: MultiFileStrategy::Merge,
         };
@@ -1350,7 +1611,8 @@ mod tests {
     fn save_shortcut_settings_is_atomic_and_validates_before_write() {
         let dir = unique_temp_dir("shortcut_atomic");
         let cfg_path = dir.join("config.toml");
-        let initial = "# 用户注释\n[general]\ntheme = \"dark\"\n\n[modifiers]\nforce_picker = \"Shift\"\n";
+        let initial =
+            "# 用户注释\n[general]\ntheme = \"dark\"\n\n[modifiers]\nforce_picker = \"Shift\"\n";
         fs::write(&cfg_path, initial).unwrap();
 
         // 非法主键必须在写入前被拒绝，原文件保持不变
@@ -1382,8 +1644,7 @@ mod tests {
             force_picker: "Ctrl+Alt".into(),
             elevate_uac: "Ctrl+Shift".into(),
         };
-        let cfg =
-            save_shortcut_settings(&cfg_path, "Alt+Shift+P", "work", 7, &modifiers).unwrap();
+        let cfg = save_shortcut_settings(&cfg_path, "Alt+Shift+P", "work", 7, &modifiers).unwrap();
         assert_eq!(cfg.general.hotkey, "Alt+Shift+P");
         assert_eq!(cfg.general.active_profile, "work");
         assert_eq!(cfg.general.history_days, 7);
